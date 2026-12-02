@@ -1,0 +1,3964 @@
+<script>
+/* ============================================================
+   E-COMMERCE CLIENT - FIXED NAVIGATION
+   ============================================================ */
+
+// ==================== STATE ====================
+let APP_CONFIG = {};
+let ALL_PRODUCTS = [];
+let CURRENT_CATEGORIES = [];
+
+// ==================== INIT (deferred-safe) ====================
+// Use setTimeout(0) so this runs *after* the DOM is parsed,
+// even if the script is placed before </body>.
+document.addEventListener('DOMContentLoaded', init);
+
+function init() {
+  // ---- DIAGNOSTIC: check critical elements ----
+  var criticalIds = [
+    'openAddProductBtn', 'openCreateAccountBtn', 'openUpdateProductBtn',
+    'addProductModal', 'createAccountModal', 'updateProductModal',
+    'appContent', 'categoryList'
+  ];
+  criticalIds.forEach(function(id) {
+    if (!document.getElementById(id)) {
+      console.error('[init DIAG] MISSING ELEMENT: #' + id);
+    }
+  });
+
+  // ============================================================
+  // SAFETY NET — ensure body scroll is never permanently locked
+  // ============================================================
+  (function ensureBodyScrollable() {
+    function checkAndRestore() {
+      const anyModalOpen = document.querySelector('.modal-overlay.show') !== null;
+      if (!anyModalOpen) {
+        if (document.body.style.overflow === 'hidden') {
+          document.body.style.overflow = '';
+          document.body.style.position = '';
+          document.body.style.width = '';
+          document.body.style.height = '';
+        }
+        if (document.documentElement.style.overflow === 'hidden') {
+          document.documentElement.style.overflow = '';
+        }
+      }
+    }
+    document.addEventListener('click', function() {
+      setTimeout(checkAndRestore, 100);
+    }, { passive: true });
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') setTimeout(checkAndRestore, 100);
+    });
+    window.addEventListener('pageshow', checkAndRestore);
+  })();
+
+  // ============================================================
+  // VIEWPORT META — re-inject for in-app browsers
+  // ============================================================
+  (function ensureViewportMeta() {
+    let meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'viewport';
+      document.head.appendChild(meta);
+    }
+    meta.setAttribute('content',
+      'width=device-width, initial-scale=1, viewport-fit=cover');
+  })();
+
+  // ============================================================
+  // CONFIG — fire and forget
+  // ============================================================
+  try {
+    google.script.run
+      .withSuccessHandler(cfg => { APP_CONFIG = cfg || {}; })
+      .withFailureHandler(err => { console.warn('Config load failed:', err); })
+      .getAppConfig();
+  } catch (e) { console.warn('getAppConfig failed:', e); }
+
+  // ============================================================
+  // FOOTER YEAR
+  // ============================================================
+  try { setFooterYear(); } catch (e) { console.warn('setFooterYear failed:', e); }
+
+  // ============================================================
+  // LOAD DATA EARLY — so content appears even if binders fail
+  // ============================================================
+  try {
+    loadCategories();
+  } catch (e) { console.error('loadCategories failed:', e); }
+
+  try {
+    loadHome();
+  } catch (e) { console.error('loadHome failed:', e); }
+
+  // ============================================================
+  // BINDERS — each in its own try/catch so one failure doesn't
+  // block the others
+  // ============================================================
+  try { bindNav(); } catch (e) { console.error('bindNav failed:', e); }
+  try { bindCategoryOverlay(); } catch (e) { console.error('bindCategoryOverlay failed:', e); }
+  try { bindModals(); } catch (e) { console.error('bindModals failed:', e); }
+  try { bindProductDetailModal(); } catch (e) { console.error('bindProductDetailModal failed:', e); }
+  try { bindUpdateProductModal(); } catch (e) { console.error('bindUpdateProductModal failed:', e); }
+
+  // Dropzone binders — only call if the function exists
+  try {
+    if (typeof bindImageDropzones === 'function') {
+      bindImageDropzones('ap');
+      bindImageDropzones('up');
+    } else {
+      console.warn('bindImageDropzones not defined — skipping dropzone binding');
+    }
+  } catch (e) { console.error('bindImageDropzones failed:', e); }
+
+  try { attachNavScrollHints(); } catch (e) { console.warn('attachNavScrollHints failed:', e); }
+
+  console.log('[init] complete');
+}
+
+// ==================== NAV BINDING (idempotent) ====================
+function bindNav() {
+  // Use event delegation on the nav container so listeners survive
+  // innerHTML changes in dropdowns, and every click is caught.
+  const nav = document.getElementById('topNav');
+  if (!nav) { console.error('topNav not found'); return; }
+
+  // Avoid double-binding if init runs twice
+  if (nav.dataset.bound === '1') return;
+  nav.dataset.bound = '1';
+
+  nav.addEventListener('click', (e) => {
+    // Any click inside the nav (button, dropdown toggle, action button) hides the footer
+    // until the newly-loaded view calls showFooter().
+    const navBtn = e.target.closest('.nav-btn, .action-btn, #categoryBtn');
+    if (navBtn) {
+      hideFooter();
+    }
+
+    // Find nearest .nav-btn for routing
+    const btn = e.target.closest('.nav-btn');
+    if (!btn) return;
+
+    // Category button has no data-view; let dropdown handle it
+    if (btn.id === 'categoryBtn') {
+      const dd = document.getElementById('categoryList');
+      if (!dd) return;
+
+      const isMobile = window.innerWidth <= 768;
+
+      if (!isMobile) {
+        // Position under the Category button
+        const rect = btn.getBoundingClientRect();
+        dd.style.top = (rect.bottom + 6) + 'px';
+        dd.style.left = rect.left + 'px';
+        dd.style.minWidth = rect.width + 'px';
+      } else {
+        // Mobile overlay — reset positioning so CSS takes over
+        dd.style.top = '';
+        dd.style.left = '';
+        dd.style.minWidth = '';
+      }
+
+      dd.classList.toggle('open');
+      return;
+    }
+
+    const view = btn.dataset.view;
+    if (!view) return;
+
+    // Visual active state
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+
+    // Route
+    switch (view) {
+      case 'home':     loadHome(); break;
+      case 'products': loadAllProducts(); break;
+      case 'contact':  renderContact(); break;
+      default: console.warn('Unknown view:', view);
+    }
+  });
+}
+
+/* ============================================================
+   DELETE PRODUCT — confirmation modal helpers
+   ============================================================ */
+function openDeleteConfirmModal() {
+  var modal = document.getElementById('upDeleteModal');
+  if (!modal) return;
+
+  // Find the current product in UP_STATE
+  var product = UP_STATE.productsInCategory.find(function(p) {
+    return p.productId === UP_STATE.productId;
+  }) || {};
+
+  document.getElementById('upDelName').textContent = product.name || '—';
+  document.getElementById('upDelCategory').textContent =
+    document.getElementById('upCurrentCategory').value || '—';
+  document.getElementById('upDelPrice').textContent =
+    product.price != null
+      ? (typeof formatPrice === 'function' ? formatPrice(product.price) : '₦' + Number(product.price).toLocaleString())
+      : '—';
+
+  var msg = document.getElementById('upDeleteMsg');
+  if (msg) { msg.textContent = ''; msg.className = 'msg'; }
+
+  if (typeof openModal === 'function') {
+    openModal('upDeleteModal');
+  } else {
+    modal.classList.add('show');
+  }
+}
+
+function closeDeleteConfirmModal() {
+  var modal = document.getElementById('upDeleteModal');
+  if (!modal) return;
+  modal.classList.remove('show');
+  if (typeof closeAllModals === 'function') {
+    // Only restore body scroll if no other modal is open
+    if (document.querySelectorAll('.modal-overlay.show').length === 0) {
+      document.body.style.overflow = '';
+      document.body.style.position = '';
+      document.body.style.width = '';
+      document.body.style.height = '';
+    }
+  }
+}
+
+function doDeleteProduct() {
+  var confirmBtn = document.getElementById('upDeleteConfirmBtn');
+  var msg = document.getElementById('upDeleteMsg');
+  if (!UP_STATE.email || !UP_STATE.productId) {
+    if (msg) { msg.textContent = 'Missing product info.'; msg.className = 'msg'; }
+    return;
+  }
+
+  if (confirmBtn) { confirmBtn.disabled = true; }
+  if (msg) { msg.textContent = 'Deleting…'; msg.className = 'msg'; }
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      if (confirmBtn) { confirmBtn.disabled = false; }
+
+      if (!res || !res.success) {
+        if (msg) {
+          msg.textContent = (res && res.message) || 'Delete failed.';
+          msg.className = 'msg';
+        }
+        return;
+      }
+
+      // Close delete modal
+      closeDeleteConfirmModal();
+
+      // Show success in update modal
+      var updateMsg = document.getElementById('upMsg');
+      if (updateMsg) {
+        updateMsg.textContent = '✅ Product deleted.';
+        updateMsg.className = 'msg success';
+        setTimeout(function() {
+          if (updateMsg.textContent.indexOf('deleted') !== -1) {
+            updateMsg.textContent = '';
+          }
+        }, 2000);
+      }
+
+      // ---- Refresh the current-category dropdown + product field ----
+      var curCatSel = document.getElementById('upCurrentCategory');
+      var cat = curCatSel ? curCatSel.value : '';
+      if (cat) {
+        // Reload products for the same category
+        loadUpProducts(cat);
+      } else {
+        // No category left — disable delete, clear fields
+        var delBtn = document.getElementById('upDeleteProductBtn');
+        if (delBtn) delBtn.disabled = true;
+        UP_STATE.productId = '';
+        var txt = document.getElementById('upCurrentProductText');
+        var price = document.getElementById('upCurrentProductPrice');
+        var desc = document.getElementById('upDescription');
+        if (txt) txt.value = '';
+        if (price) price.value = '';
+        if (desc) desc.value = '';
+        clearUpPreviews();
+      }
+
+      // Refresh Home / Products views too
+      if (typeof loadHome === 'function') loadHome();
+      if (typeof loadAllProducts === 'function') loadAllProducts();
+    })
+    .withFailureHandler(function(err) {
+      if (confirmBtn) { confirmBtn.disabled = false; }
+      if (msg) {
+        msg.textContent = 'Error: ' + (err.message || err);
+        msg.className = 'msg';
+      }
+    })
+    .deleteProduct({
+      email: UP_STATE.email,
+      productId: UP_STATE.productId
+    });
+}
+
+function closeAllModals() {
+  document.querySelectorAll('.modal-overlay.show').forEach(function(el) {
+    el.classList.remove('show');
+  });
+  if (document.querySelectorAll('.modal-overlay.show').length === 0) {
+    const scrollY = Number(document.body.dataset.scrollY || 0);
+    document.body.style.overflow = '';
+    document.body.style.position = '';
+    document.body.style.width = '';
+    document.body.style.height = '';
+    document.documentElement.style.overflow = '';
+    // Restore scroll position on the next frame
+    if (scrollY > 0) {
+      requestAnimationFrame(function() {
+        window.scrollTo(0, scrollY);
+        delete document.body.dataset.scrollY;
+      });
+    }
+  }
+}
+
+function openModal(id) {
+  closeAllModals();
+
+  const overlay = document.getElementById(id);
+  if (!overlay) {
+    console.warn('[openModal] not found:', id);
+    return null;
+  }
+
+  overlay.classList.add('show');
+  overlay.scrollTop = 0;
+
+  // Lock background scroll while modal is open
+  document.body.style.overflow = 'hidden';
+  document.body.style.position = 'fixed';
+  document.body.style.width = '100%';
+  // Save scroll position so we can restore it on close
+  document.body.dataset.scrollY = String(window.scrollY || window.pageYOffset || 0);
+
+  // Focus first interactive element
+  setTimeout(function() {
+    const firstFocusable = overlay.querySelector(
+      'input:not([type="hidden"]), select, textarea, button'
+    );
+    if (firstFocusable && typeof firstFocusable.focus === 'function') {
+      try { firstFocusable.focus({ preventScroll: true }); } catch (e) {}
+    }
+  }, 30);
+
+  return overlay;
+}
+
+/* ============================================================
+   CATEGORY OVERLAY CONTROLS (mobile)
+   ============================================================ */
+function bindCategoryOverlay() {
+  const dd = document.getElementById('categoryList');
+  if (!dd) return;
+  if (dd.dataset.overlayBound === '1') return;
+  dd.dataset.overlayBound = '1';
+
+  // Tap on a category item -> select it and close
+  dd.addEventListener('click', function(e) {
+    const item = e.target.closest('[data-cat]');
+    if (item) {
+      const cat = item.getAttribute('data-cat');
+      dd.classList.remove('open');
+      if (typeof loadCategory === 'function') {
+        loadCategory(cat);
+      }
+      return;
+    }
+    // Tap on backdrop (but not on a child item) -> close
+    if (e.target === dd) {
+      dd.classList.remove('open');
+    }
+  });
+
+  // ESC closes the overlay
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && dd.classList.contains('open')) {
+      dd.classList.remove('open');
+    }
+  });
+}
+
+// ==================== HOME ====================
+
+/* ============================================================
+   HOME VIEW — bulletproof version
+   Cannot render empty without printing a diagnosable reason.
+   ============================================================ */
+function loadHome() {
+  const el = document.getElementById('appContent');
+  if (!el) { alert('FATAL: #appContent missing in HTML'); return; }
+
+  el.innerHTML = '<div class="loading">Loading…</div>';
+  console.log('[loadHome] started');
+
+  google.script.run
+    .withSuccessHandler(function(rawProducts) {
+      console.log('[loadHome] handler fired. Raw:', rawProducts, 'type:', typeof rawProducts);
+
+      try {
+        // ---- Normalize ----
+        let products = rawProducts;
+        if (products === null || products === undefined) {
+          console.warn('[loadHome] products is null/undefined, treating as []');
+          products = [];
+        }
+        if (!Array.isArray(products)) {
+          console.error('[loadHome] products is not an array:', products);
+          el.innerHTML = '<div style="padding:40px;color:#c00;font-family:monospace;">' +
+            '⚠️ Server returned non-array:<br><pre>' + escapeHtml(JSON.stringify(products)) +
+            '</pre></div>';
+          setActiveNav('home'); 
+          showFooter();
+          return;
+        }
+
+        console.log('[loadHome] products.length =', products.length);
+
+        if (products.length === 0) {
+          el.innerHTML = '<div class="loading">📦 No products yet.</div>';
+          setActiveNav('home'); 
+          showFooter();
+          return;
+        }
+
+        // ---- Build HTML ----
+        let cardsHtml = '';
+        let ok = 0;
+        const failures = [];
+
+        products.forEach(function(p, i) {
+          try {
+            const card = cardHTML(p);
+            if (!card || card.trim().length < 20) {
+              failures.push('Product ' + i + ': cardHTML returned empty/too short');
+              return;
+            }
+            cardsHtml += card;
+            ok++;
+          } catch (err) {
+            console.error('[loadHome] cardHTML threw for product ' + i + ':', err, p);
+            failures.push('Product ' + i + ': ' + err.message);
+          }
+        });
+
+        console.log('[loadHome] cards built:', ok, '| failures:', failures.length);
+
+        if (ok === 0) {
+          el.innerHTML = '<div style="padding:40px;color:#c00;font-family:monospace;">' +
+            '⚠️ <strong>Zero cards rendered.</strong><br><br>' +
+            failures.map(escapeHtml).join('<br>') +
+            '<br><br>Open DevTools → Console for full details.</div>';
+          showFooter();
+          return;
+        }
+
+        // ---- Commit to DOM ----
+        const finalHtml =
+          '<h2 style="margin-bottom:20px;text-align:center;"></h2>' +
+          '<div class="card-grid">' + cardsHtml + '</div>';
+
+        console.log('[loadHome] setting innerHTML, length =', finalHtml.length);
+        el.innerHTML = finalHtml;
+
+        // Verify DOM actually got populated
+        const grid = el.querySelector('.card-grid');
+        const cardCount = grid ? grid.querySelectorAll('.card').length : 0;
+        console.log('[loadHome] DOM cards after innerHTML:', cardCount);
+
+        if (cardCount === 0) {
+          el.innerHTML = '<div style="padding:40px;color:#c00;font-family:monospace;">' +
+            '⚠️ innerHTML was set but no .card elements exist in DOM. ' +
+            'This means the HTML was stripped — check for malformed markup.<br><br>' +
+            'Generated HTML (first 1000 chars):<br><pre>' +
+            escapeHtml(finalHtml.substring(0, 1000)) + '</pre></div>';
+          showFooter();
+          return;
+        }
+
+        // ---- Wire up buttons ----
+        try {
+          bindCardActions();
+          console.log('[loadHome] bindCardActions succeeded');
+        } catch (err) {
+          console.error('[loadHome] bindCardActions threw:', err);
+        }
+
+        // ---- SUCCESS: reveal footer ----
+        showFooter();
+
+      } catch (fatal) {
+        console.error('[loadHome] FATAL:', fatal);
+        el.innerHTML = '<div style="padding:40px;color:#c00;font-family:monospace;">' +
+          '💥 FATAL in loadHome:<br>' + escapeHtml(fatal.message) +
+          '<br><br>' + escapeHtml(fatal.stack || '') + '</div>';
+        showFooter();
+      }
+    })
+    .withFailureHandler(function(err) {
+      console.error('[loadHome] server error:', err);
+      el.innerHTML = '<div style="padding:40px;color:#c00;font-family:monospace;">' +
+        '❌ SERVER ERROR: ' + escapeHtml(err && err.message ? err.message : String(err)) +
+        '</div>';
+      setActiveNav('home'); 
+      showFooter();
+    })
+    .getRandomHomeProducts();
+}
+
+/* ============================================================
+   cardHTML — cannot return empty, cannot throw
+   ============================================================ */
+function cardHTML(p) {
+  if (!p || typeof p !== 'object') {
+    return '<div class="card" style="padding:20px;border:2px solid red;">' +
+      '⚠️ Invalid product: ' + escapeHtml(String(p)) + '</div>';
+  }
+
+  var name        = String(p.name || 'Untitled');
+  var description = String(p.description || '');
+  var price       = (p.price == null || p.price === '') ? '0' : String(p.price);
+  var whatsapp    = String(p.whatsapp || '');
+  var id          = p.id == null ? '' : String(p.id);
+
+  // Truncate description to ~100 chars for the card
+  var descSnippet = description.trim();
+  if (descSnippet.length > 100) {
+    descSnippet = descSnippet.substring(0, 100).replace(/\s+\S*$/, '') + '…';
+  }
+
+  var imgs = [];
+  [p.image1, p.image2, p.image3].forEach(function(u) {
+    if (u && typeof u === 'string' && u.trim().length > 0) imgs.push(u.trim());
+  });
+
+  var firstImg = imgs.length > 0 ? imgs[0] : '';
+  var fileIdMatch = firstImg.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  var fileId = fileIdMatch ? fileIdMatch[1] : '';
+
+  var fallbackUrl = fileId ? 'https://lh3.googleusercontent.com/d/' + fileId + '=w1000' : '';
+  var placeholder = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="280" height="200">' +
+    '<rect width="280" height="200" fill="#eef2f7"/>' +
+    '<text x="140" y="105" text-anchor="middle" font-family="sans-serif" ' +
+    'font-size="14" fill="#888">No Image</text></svg>');
+
+  var imgSrc = firstImg || placeholder;
+  var onerrorJs = fileId
+    ? 'this.onerror=null;this.src=\'' + fallbackUrl.replace(/'/g, "\\'") + '\';' +
+      'this.onerror=function(){this.onerror=null;this.src=\'' + placeholder.replace(/'/g, "\\'") + '\';};'
+    : 'this.onerror=null;this.src=\'' + placeholder.replace(/'/g, "\\'") + '\';';
+
+  var imgsAttr = escapeHtml(JSON.stringify(imgs));
+
+  var productJson = escapeHtml(JSON.stringify({
+    id: id,
+    productId: String(p.productId || ''), 
+    name: name,
+    price: price,
+    qty: Number(p.qty || 0),
+    category: String(p.category || ''),
+    description: description,
+    whatsapp: whatsapp,
+    image1: imgs[0] || '',
+    image2: imgs[1] || '',
+    image3: imgs[2] || ''
+  }));
+
+  var html = '';
+  html += '<div class="card"';
+  html +=   ' data-imgs="' + imgsAttr + '"';
+  html +=   ' data-wa="' + escapeHtml(whatsapp) + '"';
+  html +=   ' data-id="' + escapeHtml(id) + '"';
+  html +=   ' data-price="' + priceToNumber(price) + '"';
+  html +=   ' data-name="' + escapeHtml(name) + '"';
+  html +=   ' data-product="' + productJson + '">';
+
+  // ---- Image ----
+  html +=   '<div class="card-img-wrap">';
+  html +=     '<img src="' + escapeHtml(imgSrc) + '"';
+  html +=          ' alt="' + escapeHtml(name) + '"';
+  html +=          ' data-idx="0"';
+  html +=          ' loading="lazy"';
+  html +=          ' referrerpolicy="no-referrer"';
+  html +=          ' onerror="' + onerrorJs + '">';
+  if (imgs.length > 1) {
+    html += '<button class="card-img-nav prev" onclick="cycleImg(this,-1)">‹</button>';
+    html += '<button class="card-img-nav next" onclick="cycleImg(this,1)">›</button>';
+  }
+  html +=   '</div>';
+
+  // ---- Body: name, description, price, actions ----
+  html +=   '<div class="card-body">';
+  html +=     '<h3 class="card-name">' + escapeHtml(name) + '</h3>';
+
+  if (descSnippet) {
+    html +=   '<p class="card-desc">' + escapeHtml(descSnippet) + '</p>';
+  }
+
+  // ---- Price + Qty side by side ----
+  var qtyNum = Number(p.qty || 0);
+  var qtyLabel = qtyNum > 0 ? 'Qty: ' + qtyNum : 'Out of stock';
+  var qtyClass = qtyNum > 0 ? 'card-qty' : 'card-qty card-qty-out';
+
+  html +=   '<div class="card-price-qty-row">';
+  html +=     '<div class="card-price">' + formatPrice(price) + '</div>';
+  html +=     '<div class="' + qtyClass + '">' + escapeHtml(qtyLabel) + '</div>';
+  html +=   '</div>';
+
+  // ---- Actions: WhatsApp + View Details / Buy on same row ----
+  html +=     '<div class="card-actions">';
+
+  html +=       '<button class="wa-btn" title="Chat on WhatsApp" aria-label="Chat on WhatsApp">' +
+                  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">' +
+                    '<path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/>' +
+                  '</svg>' +
+                '</button>';
+
+  html +=       '<button class="view-details-btn" onclick="viewProductDetails(this)" title="View details and buy">View Details / Buy</button>';
+  html +=     '</div>';
+
+  html +=   '</div>';  // .card-body
+  html += '</div>';    // .card
+
+  return html;
+}
+
+/**
+ * Click handler for the "View Details" button on any card.
+ * Reads the embedded product JSON from the card's data-product attribute.
+ */
+function viewProductDetails(btnEl) {
+  console.log('[viewProductDetails] clicked');
+
+  try {
+    var card = btnEl.closest('.card');
+    if (!card) {
+      console.error('[viewProductDetails] no .card ancestor found');
+      alert('Error: could not find product card.');
+      return;
+    }
+
+    var raw = card.getAttribute('data-product');
+    console.log('[viewProductDetails] raw product attr:', raw);
+
+    if (!raw) {
+      console.error('[viewProductDetails] card has no data-product attribute');
+      alert('Error: product data missing. Please hard-refresh the page.');
+      return;
+    }
+
+    // HTML attribute was escaped — the browser un-escapes it on getAttribute,
+    // so JSON.parse works directly on the decoded string.
+    var product = JSON.parse(raw);
+    console.log('[viewProductDetails] parsed product:', product);
+
+    if (typeof openProductDetail !== 'function') {
+      console.error('[viewProductDetails] openProductDetail is not a function');
+      alert('Error: detail modal function is missing. Deploy the latest version.');
+      return;
+    }
+
+    openProductDetail(product);
+    console.log('[viewProductDetails] openProductDetail returned OK');
+  } catch (err) {
+    console.error('[viewProductDetails] failed:', err);
+    alert('View Details error: ' + err.message);
+  }
+}
+
+
+/* ============================================================
+   bindCardActions — safe against missing elements
+   ============================================================ */
+function bindCardActions() {
+  var cards = document.querySelectorAll('.card');
+  console.log('[bindCardActions] binding', cards.length, 'cards');
+
+  cards.forEach(function(card) {
+    var wa     = card.getAttribute('data-wa') || '';
+    var name   = card.getAttribute('data-name') || 'this product';
+    var price  = card.getAttribute('data-price') || '';
+
+    var waBtn = card.querySelector('.wa-btn');
+    if (waBtn) {
+      if (wa) {
+        waBtn.onclick = function() {
+          var num = wa.replace(/[^0-9]/g, '');
+          window.open('https://wa.me/' + num + '?text=' +
+            encodeURIComponent('Hi, I am interested in ' + name), '_blank');
+        };
+      } else {
+        waBtn.style.display = 'none';
+      }
+    }
+  });
+}
+
+/* ============================================================
+   escapeHtml — hardened
+   ============================================================ */
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Sets the footer copyright year to the current year.
+ * Runs at page load, so it's always correct.
+ */
+function setFooterYear() {
+  var el = document.getElementById('footerYear');
+  if (!el) return;
+  el.textContent = new Date().getFullYear();
+}
+
+/**
+ * Reveals the footer. Called by loadHome() when its content is ready
+ * (on success, on failure, or on empty state).
+ * Idempotent — safe to call multiple times.
+ */
+function showFooter() {
+  var footer = document.getElementById('siteFooter');
+  if (footer && footer.style.display === 'none') {
+    footer.style.display = '';
+  }
+}
+
+function hideFooter() {
+  var footer = document.getElementById('siteFooter');
+  if (footer) footer.style.display = 'none';
+}
+
+/**
+ * Synchronizes the active state of the nav buttons to match the currently
+ * displayed view. Called by every view loader (loadHome, loadAllProducts,
+ * loadCategory, renderContact) and by the modal close handlers that
+ * navigate to a view.
+ *
+ * @param {string} view - one of: 'home', 'products', 'contact', 'category'
+ */
+function setActiveNav(view) {
+  // Remove .active from all nav buttons
+  document.querySelectorAll('.nav-btn').forEach(function(b) {
+    b.classList.remove('active');
+  });
+
+  if (!view) return;
+
+  if (view === 'category') {
+    // Category is not a .nav-btn[data-view] — it's the dropdown trigger
+    var catBtn = document.getElementById('categoryBtn');
+    if (catBtn) catBtn.classList.add('active');
+    return;
+  }
+
+  // Home / Products / Contact — find the nav-btn with matching data-view
+  var target = document.querySelector('.nav-btn[data-view="' + view + '"]');
+  if (target) target.classList.add('active');
+}
+
+/**
+ * Formats a price value as Nigerian Naira with thousand separators.
+ * - "500000"     → "₦500,000"
+ * - 500000       → "₦500,000"
+ * - "500000.5"   → "₦500,000.50"
+ * - "₦500000"    → "₦500,000"  (strips existing ₦ first)
+ * - "500,000"    → "₦500,000"  (strips existing commas)
+ * - "" / null    → "₦0"
+ */
+function formatPrice(value) {
+  if (value === null || value === undefined || value === '') return '₦0';
+
+  // Strip everything except digits, dot, and minus
+  var cleaned = String(value).replace(/[^0-9.-]/g, '');
+  var num = Number(cleaned);
+
+  if (isNaN(num)) return '₦' + escapeHtml(String(value));
+
+  // Preserve decimals if present, otherwise show whole number
+  var hasDecimals = cleaned.indexOf('.') !== -1;
+  var formatted = hasDecimals
+    ? num.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : num.toLocaleString('en-NG');
+
+  return '₦' + formatted;
+}
+
+function priceToNumber(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  var cleaned = String(value).replace(/[^0-9.-]/g, '');
+  var num = Number(cleaned);
+  return isNaN(num) ? 0 : num;
+}
+
+// ==================== ALL PRODUCTS ====================
+function loadAllProducts() {
+  const el = document.getElementById('appContent');
+  el.innerHTML = '<div class="loading">Loading products…</div>';
+  google.script.run
+    .withSuccessHandler(products => {
+      ALL_PRODUCTS = products || [];
+      renderProductView(ALL_PRODUCTS);
+      setActiveNav('products');
+      if (typeof showFooter === 'function') showFooter();   // ← MUST be here
+    })
+    .withFailureHandler(err => {
+      el.innerHTML = '<div class="loading">Error: ' + esc(err.message) + '</div>';
+      setActiveNav('products');
+      if (typeof showFooter === 'function') showFooter();   // ← MUST be here
+    })
+    .getAllProducts();
+}
+
+function renderProductView(products) {
+  const el = document.getElementById('appContent');
+  el.innerHTML =
+    '<input class="search-bar" id="searchInput" placeholder="Search products by name…">' +
+    '<div class="card-grid" id="productGrid">' +
+      products.map(p => cardHTML(p)).join('') +
+    '</div>';
+  const input = document.getElementById('searchInput');
+  if (input) {
+    input.addEventListener('input', e => {
+      const q = e.target.value.toLowerCase();
+      // const filtered = ALL_PRODUCTS.filter(p => p.name.toLowerCase().includes(q));
+      const filtered = ALL_PRODUCTS.filter(function(p) {
+        var n = String(p.name || '').toLowerCase();
+        var d = String(p.description || '').toLowerCase();
+        return n.indexOf(q) !== -1 || d.indexOf(q) !== -1;
+      });
+
+      document.getElementById('productGrid').innerHTML = filtered.map(p => cardHTML(p)).join('');
+      bindCardActions();
+    });
+  }
+  bindCardActions();
+}
+
+// ==================== CATEGORY ====================
+function loadCategories() {
+  google.script.run
+    .withSuccessHandler(cats => {
+      CURRENT_CATEGORIES = cats || [];
+      const list = document.getElementById('categoryList');
+      if (!list) return;
+      list.innerHTML = CURRENT_CATEGORIES.length
+        ? CURRENT_CATEGORIES.map(c => `<div data-cat="${esc(c)}">${esc(c)}</div>`).join('')
+        : '<div style="padding:10px 16px;color:#888;font-size:.85rem;">No categories yet</div>';
+    })
+    .withFailureHandler(err => {
+      console.warn('Category load failed:', err);
+    })
+    .getCategories();
+}
+
+function loadCategory(cat) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  const el = document.getElementById('appContent');
+  el.innerHTML = '<div class="loading">Loading…</div>';
+  google.script.run
+    .withSuccessHandler(products => {
+      products = products || [];
+      el.innerHTML =
+        `<h2 style="margin-bottom:20px;text-align:center;">${esc(cat)}</h2>` +
+        (products.length === 0
+          ? '<div class="loading">No products in this category.</div>'
+          : '<div class="card-grid">' + products.map(p => cardHTML(p)).join('') + '</div>');
+      bindCardActions();
+      setActiveNav('category'); 
+      showFooter();
+    })
+    .withFailureHandler(err => {
+      el.innerHTML = '<div class="loading">Error: ' + esc(err.message) + '</div>';
+      setActiveNav('category');   // ← ADD
+      showFooter();
+    })
+    .getProductsByCategory(cat);
+}
+
+window.cycleImg = function(btn, dir) {
+  const card = btn.closest('.card');
+  let imgs;
+  try {
+    imgs = JSON.parse(card.dataset.imgs);
+  } catch (e) {
+    return;
+  }
+  if (!imgs.length) return;
+
+  const imgEl = card.querySelector('.card-img-wrap img');
+  let idx = parseInt(imgEl.dataset.idx || '0', 10);
+  idx = (idx + dir + imgs.length) % imgs.length;
+
+  const newUrl = imgs[idx];
+  // Same fallback chain for non-first images
+  const fileIdMatch = newUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  const fileId = fileIdMatch ? fileIdMatch[1] : '';
+  const fallbackUrl = fileId ? 'https://lh3.googleusercontent.com/d/' + fileId + '=w1000' : '';
+  const placeholder = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="280" height="200">' +
+    '<rect width="280" height="200" fill="#eef2f7"/>' +
+    '<text x="140" y="105" text-anchor="middle" font-size="14" fill="#888">No Image</text></svg>');
+
+  imgEl.onerror = function() {
+    this.onerror = null;
+    if (fallbackUrl && this.src !== fallbackUrl) {
+      this.src = fallbackUrl;
+    } else {
+      this.src = placeholder;
+    }
+  };
+  imgEl.src = newUrl;
+  imgEl.dataset.idx = idx;
+};
+
+function bindCardActions() {
+  document.querySelectorAll('.card').forEach(card => {
+    const wa = card.dataset.wa;
+    const waBtn = card.querySelector('.wa-btn');
+    if (waBtn && wa) {
+      waBtn.onclick = () => {
+        const num = wa.replace(/[^0-9]/g, '');
+        window.open('https://wa.me/' + num + '?text=' +
+          encodeURIComponent('Hi, I am interested in ' + card.dataset.name), '_blank');
+      };
+    } else if (waBtn) {
+      waBtn.style.display = 'none';
+    }
+  });
+}
+
+/* ============================================================
+   PRODUCT DETAIL MODAL
+   ============================================================ */
+
+// State for the current detail view
+var PD_STATE = {
+  product: null,
+  images: [],
+  index: 0
+};
+
+/**
+ * Opens the product detail modal for a product object.
+ * Called with the raw product object (not the DOM card) so we have
+ * access to name, price, description, image1..3, whatsapp, id.
+ */
+function openProductDetail(product) {
+  if (!product || typeof product !== 'object') {
+    console.warn('openProductDetail: invalid product', product);
+    return;
+  }
+
+  // Normalize
+  var images = [product.image1, product.image2, product.image3]
+    .map(function(u) { return u && String(u).trim() ? String(u).trim() : ''; })
+    .filter(function(u) { return u.length > 0; });
+
+  PD_STATE.product = product;
+  PD_STATE.images = images;
+  PD_STATE.index = 0;
+
+  // Populate text fields
+  document.getElementById('pdName').textContent = String(product.name || 'Untitled');
+  document.getElementById('pdPrice').textContent = formatPrice(product.price);
+  document.getElementById('pdCategory').textContent = String(product.category || '');
+
+  // ---- QTY badge + Qty To Buy input ----
+  var qty = Number(product.qty || 0);
+  var qtyEl = document.getElementById('pdQty');
+  if (qtyEl) {
+    if (qty > 0) {
+      qtyEl.textContent = 'Qty: ' + qty;
+      qtyEl.style.display = '';
+      qtyEl.style.background = '#e8f5e9';
+      qtyEl.style.color = '#1a7a2e';
+    } else {
+      qtyEl.textContent = 'Out of stock';
+      qtyEl.style.display = '';
+      qtyEl.style.background = '#ffe6e6';
+      qtyEl.style.color = '#b00020';
+    }
+  }
+
+  var qtyToBuyInput = document.getElementById('pdQtyToBuy');
+  if (qtyToBuyInput) {
+    if (qty > 0) {
+      qtyToBuyInput.disabled = false;
+      qtyToBuyInput.value = 1;
+      qtyToBuyInput.max = qty;
+    } else {
+      qtyToBuyInput.disabled = true;
+      qtyToBuyInput.value = 0;
+      qtyToBuyInput.max = 0;
+    }
+  }
+
+  // ── WIRE QTY STEPPER BUTTONS ──
+  var stepper = document.querySelector('#productDetailModal .pd-qty-stepper');
+  if (stepper) {
+    var minusBtn = stepper.querySelector('.pd-qty-step.minus');
+    var plusBtn = stepper.querySelector('.pd-qty-step.plus');
+    var qtyInput = document.getElementById('pdQtyToBuy');
+
+    function adjustQty(delta) {
+      if (!qtyInput || qtyInput.disabled) return;
+      var current = Math.max(1, Math.floor(Number(qtyInput.value) || 1));
+      var max = Number(qtyInput.max || 0);
+      var next = current + delta;
+      if (next < 1) next = 1;
+      if (max > 0 && next > max) next = max;
+      qtyInput.value = next;
+      qtyInput.dispatchEvent(new Event('input', { bubbles: true }));
+      qtyInput.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    if (minusBtn) {
+      minusBtn.disabled = qty <= 0;
+      minusBtn.onclick = function() { adjustQty(-1); };
+    }
+    if (plusBtn) {
+      plusBtn.disabled = qty <= 0;
+      plusBtn.onclick = function() { adjustQty(+1); };
+    }
+  }
+
+  // Live total preview + buy button
+  var buyBtn = document.getElementById('pdBuyBtn');
+  function updatePdTotal() {
+    var q = Math.max(1, Math.floor(Number(qtyToBuyInput ? qtyToBuyInput.value : 1) || 1));
+    if (qtyToBuyInput && qtyToBuyInput.value !== String(q)) qtyToBuyInput.value = q;
+    var unitPrice = Number(product.price || 0);
+    var total = unitPrice * q;
+    var priceEl = document.getElementById('pdPrice');
+    if (priceEl) {
+      priceEl.textContent = formatPrice(total) + '  (₦' + Number(unitPrice).toLocaleString() + ' × ' + q + ')';
+    }
+  }
+  if (qtyToBuyInput) {
+    qtyToBuyInput.addEventListener('input', updatePdTotal);
+    qtyToBuyInput.addEventListener('change', updatePdTotal);
+  }
+  updatePdTotal();
+
+  if (buyBtn) {
+    buyBtn.onclick = function() {
+      const qtyToBuy = qtyToBuyInput && !qtyToBuyInput.disabled
+        ? Math.max(1, Math.floor(Number(qtyToBuyInput.value) || 1))
+        : 1;
+
+      buyProductDirect(product, qtyToBuy, 'detail');
+    };
+  }
+
+  document.getElementById('pdDesc').textContent = String(product.description || 'No description provided.');
+
+  // Build slides
+  var track = document.getElementById('pdGalleryTrack');
+  track.innerHTML = '';
+  if (images.length === 0) {
+    var emptySlide = document.createElement('div');
+    emptySlide.className = 'pd-slide pd-empty';
+    emptySlide.innerHTML =
+      '<svg width="60" height="60" viewBox="0 0 24 24" fill="none" ' +
+      'stroke="#888" stroke-width="1.5">' +
+      '<rect x="3" y="3" width="18" height="18" rx="2"/>' +
+      '<circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>' +
+      '<span>No image available</span>';
+    track.appendChild(emptySlide);
+  } else {
+    images.forEach(function(src, i) {
+      var slide = document.createElement('div');
+      slide.className = 'pd-slide';
+      var img = document.createElement('img');
+      img.src = src;
+      img.alt = (product.name || 'Product') + ' — image ' + (i + 1);
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.onerror = function() {
+        img.onerror = null;
+        img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">' +
+          '<rect width="400" height="300" fill="#1a1a2e"/>' +
+          '<text x="200" y="155" text-anchor="middle" font-family="sans-serif" ' +
+          'font-size="14" fill="#888">Image failed to load</text></svg>');
+      };
+      slide.appendChild(img);
+      track.appendChild(slide);
+    });
+  }
+
+  // Build dots
+  var dots = document.getElementById('pdDots');
+  dots.innerHTML = '';
+  if (images.length > 1) {
+    images.forEach(function(_, i) {
+      var dot = document.createElement('button');
+      dot.className = 'pd-dot' + (i === 0 ? ' active' : '');
+      dot.setAttribute('aria-label', 'Go to image ' + (i + 1));
+      dot.onclick = function() { pdGoTo(i); };
+      dots.appendChild(dot);
+    });
+  }
+
+  // Show/hide arrows
+  var prev = document.getElementById('pdPrevBtn');
+  var next = document.getElementById('pdNextBtn');
+  if (images.length > 1) {
+    prev.hidden = false;
+    next.hidden = false;
+  } else {
+    prev.hidden = true;
+    next.hidden = true;
+  }
+
+  // Wire WhatsApp
+  var wa = String(product.whatsapp || '').replace(/[^0-9]/g, '');
+  var waBtn = document.getElementById('pdWaBtn');
+  if (wa) {
+    waBtn.style.display = '';
+    waBtn.onclick = function() {
+      window.open(
+        'https://wa.me/' + wa + '?text=' +
+        encodeURIComponent('Hi, I am interested in ' + (product.name || 'this product')),
+        '_blank'
+      );
+    };
+  } else {
+    waBtn.style.display = 'none';
+  }
+
+  // Apply current transform (index 0 → no shift)
+  pdUpdateTransform();
+
+  // Open modal
+  openModal('productDetailModal');
+}
+
+/**
+ * THE single function used by BOTH the card Buy button and the
+ * View Details Buy Now button. Computes totalKobo locally and
+ * opens Paystack with that fixed value.
+ *
+ * @param {object} product   - product object with { productId, name, price, qty, whatsapp, ... }
+ * @param {number} qtyToBuy  - integer, the user-selected quantity
+ * @param {string} sourceTag - 'card' or 'detail' (for console logs only)
+ */
+function buyProductDirect(product, qtyToBuy, sourceTag) {
+  sourceTag = sourceTag || 'buy';
+
+  // ---- 1. Validate product ----
+  if (!product || !product.productId) {
+    alert('Product identity missing. Refresh the page.');
+    return;
+  }
+
+  // ---- 2. Validate Paystack availability ----
+  if (!APP_CONFIG.paystackPublicKey || APP_CONFIG.paystackPublicKey.includes('YOUR_PUBLIC')) {
+    alert('Paystack public key not configured. Contact the store owner.');
+    return;
+  }
+  if (typeof PaystackPop === 'undefined') {
+    alert('Payment library not loaded. Reload the page.');
+    return;
+  }
+
+  // ---- 3. Read and validate qty + unit price ----
+  const qty = Math.max(1, Math.floor(Number(qtyToBuy) || 1));
+  const unitPrice = Number(product.price || 0);
+  const stockQty = Number(product.qty || 0);
+
+  if (!unitPrice || unitPrice <= 0) {
+    alert('Product price missing. Refresh the page.');
+    return;
+  }
+  if (stockQty > 0 && qty > stockQty) {
+    alert('Only ' + stockQty + ' unit(s) available.');
+    return;
+  }
+
+  // ---- 4. Compute total ONCE — this value is frozen ----
+  const totalKobo = Math.round(unitPrice * qty * 100);
+
+  console.log('[' + sourceTag + 'Buy] product:', product.productId,
+              '| unit:', unitPrice,
+              '| qty:', qty,
+              '| totalKobo:', totalKobo,
+              '| ₦' + (totalKobo / 100).toLocaleString());
+
+  // ---- 5. Snapshot everything into local consts so async can't corrupt it ----
+  const FINAL_PRODUCT_ID   = String(product.productId);
+  const FINAL_PRODUCT_NAME = String(product.name || '');
+  const FINAL_UNIT_PRICE   = unitPrice;
+  const FINAL_QTY          = qty;
+  const FINAL_AMOUNT_KOBO  = totalKobo;
+  const FINAL_SELLER_EMAIL = String(product.email || '');
+
+  // ---- 6. Open Paystack with the FROZEN amount ----
+  const handler = PaystackPop.setup({
+    key: APP_CONFIG.paystackPublicKey,
+    email: 'buyer@example.com',       // ⚠️ collect real email in production
+    amount: FINAL_AMOUNT_KOBO,         // ← THE ONLY VALUE PAYSTACK READS
+    currency: 'NGN',
+    ref: 'TXN_' + Date.now() + '_' + Math.floor(Math.random() * 1e6),
+    metadata: {
+      productId: FINAL_PRODUCT_ID,
+      productName: FINAL_PRODUCT_NAME,
+      qty: FINAL_QTY,
+      unitPrice: FINAL_UNIT_PRICE,
+      totalNGN: FINAL_AMOUNT_KOBO / 100,
+      source: sourceTag
+    },
+    callback: function(response) {
+      finalizeCheckout(response.reference, FINAL_PRODUCT_ID, FINAL_SELLER_EMAIL, FINAL_QTY);
+    },
+    onClose: function() { /* user closed popup */ }
+  });
+
+  console.log('[' + sourceTag + 'Buy] Paystack amount sent:', FINAL_AMOUNT_KOBO);
+  handler.openIframe();
+}
+
+/** Moves the gallery to a specific index */
+function pdGoTo(index) {
+  var total = PD_STATE.images.length;
+  if (total === 0) return;
+  // Wrap around
+  PD_STATE.index = ((index % total) + total) % total;
+  pdUpdateTransform();
+  pdUpdateDots();
+}
+
+/** Slides the track to show the current index */
+function pdUpdateTransform() {
+  var track = document.getElementById('pdGalleryTrack');
+  if (!track) return;
+  var shift = -PD_STATE.index * 100;
+  track.style.transform = 'translateX(' + shift + '%)';
+}
+
+/** Syncs dot active state */
+function pdUpdateDots() {
+  var dots = document.querySelectorAll('#pdDots .pd-dot');
+  dots.forEach(function(d, i) {
+    d.classList.toggle('active', i === PD_STATE.index);
+  });
+}
+
+/** Closes the detail modal */
+function closeProductDetail() {
+  var modal = document.getElementById('productDetailModal');
+  if (!modal) return;
+  modal.classList.remove('show');
+  // Optional: reset transform to avoid flicker on reopen
+  PD_STATE.index = 0;
+}
+
+/**
+ * Binds the modal's static controls (close, prev, next, backdrop, ESC).
+ * Call once from init/bindModals.
+ */
+function bindProductDetailModal() {
+  var modal = document.getElementById('productDetailModal');
+  if (!modal) return;
+  if (modal.dataset.bound === '1') return;
+  modal.dataset.bound = '1';
+
+  // Close (×)
+  var closeBtn = document.getElementById('pdCloseBtn');
+  if (closeBtn) closeBtn.onclick = closeProductDetail;
+
+  // Prev / Next arrows
+  var prev = document.getElementById('pdPrevBtn');
+  var next = document.getElementById('pdNextBtn');
+  if (prev) prev.onclick = function() { pdGoTo(PD_STATE.index - 1); };
+  if (next) next.onclick = function() { pdGoTo(PD_STATE.index + 1); };
+
+  // Backdrop click closes
+  modal.addEventListener('click', function(e) {
+    if (e.target === modal) closeProductDetail();
+  });
+
+  // Keyboard: ESC closes, arrows navigate
+  document.addEventListener('keydown', function(e) {
+    if (!modal.classList.contains('show')) return;
+    if (e.key === 'Escape') { closeProductDetail(); }
+    else if (e.key === 'ArrowLeft') { pdGoTo(PD_STATE.index - 1); }
+    else if (e.key === 'ArrowRight') { pdGoTo(PD_STATE.index + 1); }
+  });
+}
+
+// ==================== PAYSTACK ====================
+/* ============================================================
+   CHECKOUT FLOW
+   Called from Buy buttons on cards and from the detail modal.
+   ============================================================ */
+function initiateCheckout(productId, productName, unitPrice, qtyToBuy, totalKobo) {
+  if (!productId) {
+    alert('This product cannot be purchased (missing product ID).');
+    return;
+  }
+  if (!APP_CONFIG.paystackPublicKey || APP_CONFIG.paystackPublicKey.includes('YOUR_PUBLIC')) {
+    alert('Paystack public key not configured. Contact the store owner.');
+    return;
+  }
+  if (typeof PaystackPop === 'undefined') {
+    alert('Payment library not loaded. Check your connection and reload.');
+    return;
+  }
+
+  const qty      = Math.max(1, Math.floor(Number(qtyToBuy) || 1));
+  const unit     = Number(unitPrice || 0);
+  const amount   = totalKobo != null
+    ? Number(totalKobo)
+    : Math.round(unit * qty * 100);
+
+  if (!amount || amount <= 0) {
+    alert('Invalid payment amount. Please refresh and try again.');
+    return;
+  }
+
+  console.log('[initiateCheckout] Paystack amount (kobo):', amount,
+              '= ₦' + (amount / 100).toLocaleString());
+
+  showCheckoutOverlay('Checking availability…');
+
+  google.script.run
+    .withSuccessHandler(function(check) {
+      // Server validates stock only — the amount is client-computed
+      if (!check || !check.ok) {
+        hideCheckoutOverlay();
+        alert(check && check.message ? check.message : 'Product is no longer available.');
+        if (typeof loadHome === 'function') loadHome();
+        return;
+      }
+
+      const product = check.product;
+      hideCheckoutOverlay();
+
+      // ---- Paystack uses the CLIENT-COMPUTED amount ----
+      const handler = PaystackPop.setup({
+        key: APP_CONFIG.paystackPublicKey,
+        email: 'buyer@example.com', // ⚠️ Replace with collected buyer email in production
+        amount: amount,              // ← client-computed total (kobo)
+        currency: 'NGN',
+        ref: 'TXN_' + Date.now() + '_' + Math.floor(Math.random() * 1e6),
+        metadata: {
+          productId: product.productId,
+          productName: product.name,
+          qty: qty,
+          unitPrice: unit,
+          totalNGN: amount / 100
+        },
+        callback: function(response) {
+          finalizeCheckout(response.reference, product.productId, product.email, qty);
+        },
+        onClose: function() { hideCheckoutOverlay(); }
+      });
+
+      handler.openIframe();
+    })
+    .withFailureHandler(function(err) {
+      hideCheckoutOverlay();
+      alert('Availability check failed: ' + (err.message || err));
+    })
+    .beginCheckout(String(productId), '', qty);
+}
+
+/**
+ * Calls the server to verify + finalize after Paystack returns a reference.
+ */
+function finalizeCheckout(reference, productId, sellerEmail, qtyToBuy) {
+  showCheckoutOverlay('Verifying payment…');
+
+  const qty = Math.max(1, Math.floor(Number(qtyToBuy) || 1));
+
+  google.script.run
+    .withSuccessHandler(function(res) {
+      hideCheckoutOverlay();
+
+      if (res && res.ok) {
+        alert(
+          '✅ Payment successful!\n\n' +
+          'Reference: ' + res.reference + '\n' +
+          'Amount: ₦' + Number(res.amount / 100).toLocaleString() + '\n\n' +
+          'Thank you!'
+        );
+        if (typeof loadHome === 'function') loadHome();
+        if (typeof loadAllProducts === 'function') loadAllProducts();
+      } else {
+        alert(
+          '⚠️ Payment was made but finalization failed.\n\n' +
+          (res && res.message ? res.message : 'Unknown error') + '\n\n' +
+          'Please contact the store with this reference: ' + reference
+        );
+      }
+    })
+    .withFailureHandler(function(err) {
+      hideCheckoutOverlay();
+      alert(
+        '⚠️ Could not reach the server to finalize.\n\n' +
+        'Your payment reference: ' + reference + '\n' +
+        'Error: ' + (err.message || err) + '\n\n' +
+        'Please contact the store with this reference.'
+      );
+    })
+    .verifyAndFinalize(reference, productId, sellerEmail, qty);
+}
+
+/* ---- Simple overlay ---- */
+function showCheckoutOverlay(text) {
+  let ov = document.getElementById('checkoutOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'checkoutOverlay';
+    ov.style.cssText =
+      'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99998;' +
+      'display:flex;align-items:center;justify-content:center;' +
+      'color:#fff;font-family:system-ui,sans-serif;font-size:1.1rem;';
+    document.body.appendChild(ov);
+  }
+  ov.textContent = text || 'Processing…';
+  ov.style.display = 'flex';
+}
+function hideCheckoutOverlay() {
+  const ov = document.getElementById('checkoutOverlay');
+  if (ov) ov.style.display = 'none';
+}
+
+// ==================== CONTACT ====================
+function renderContact() {
+  document.getElementById('appContent').innerHTML = `
+    <div class="contact-box">
+      <h2>Contact Us</h2>
+      <p>Have questions? Reach out via WhatsApp or email.</p>
+      <p style="margin-top:20px;font-size:1.1rem;">📧 support@example.com</p>
+    </div>`;
+  setActiveNav('contact');
+  showFooter();
+}
+
+// ==================== MODALS ====================
+function bindModals() {
+  const get = id => document.getElementById(id);
+
+  // Helper: open a modal through the centralized openModal() if available,
+  // else fall back to classList. Wrapped so a missing function can't throw.
+  function safeOpen(id) {
+    const el = get(id);
+    if (!el) { console.warn('[bindModals] missing modal:', id); return; }
+    if (typeof openModal === 'function') {
+      openModal(id);
+    } else {
+      el.classList.add('show');
+    }
+  }
+
+  // Helper: close a modal safely.
+  function safeClose(id) {
+    const el = get(id);
+    if (el) el.classList.remove('show');
+    // Also restore body scroll if no modals remain
+    if (document.querySelectorAll('.modal-overlay.show').length === 0) {
+      document.body.style.overflow = '';
+      document.body.style.position = '';
+      document.body.style.width = '';
+    }
+  }
+
+  // ============================================================
+  // 1. CRITICAL: main open buttons — bind FIRST
+  //    (even if anything below throws, these still work)
+  // ============================================================
+
+  const openCA = get('openCreateAccountBtn');
+  if (openCA) openCA.onclick = () => safeOpen('createAccountModal');
+
+  const openAP = get('openAddProductBtn');
+  if (openAP) openAP.onclick = () => {
+    if (typeof openAddProductModal === 'function') openAddProductModal();
+    else { console.error('[bindModals] openAddProductModal not defined'); safeOpen('addProductModal'); }
+  };
+
+  const openUP = get('openUpdateProductBtn');
+  if (openUP) openUP.onclick = () => {
+    if (typeof openUpdateProductModal === 'function') openUpdateProductModal();
+    else { console.error('[bindModals] openUpdateProductModal not defined'); safeOpen('updateProductModal'); }
+  };
+
+  // ============================================================
+  // 2. CRITICAL: close buttons for each modal
+  // ============================================================
+
+  // Create Account — close
+  const caClose = get('caCloseBtn');
+  if (caClose) caClose.onclick = () => safeClose('createAccountModal');
+  const caCloseX = get('caCloseBtnX');
+  if (caCloseX) caCloseX.onclick = () => safeClose('createAccountModal');
+
+  // Add Product — close (X and bottom Close)
+  const apCloseX = get('apCloseBtn');
+  if (apCloseX) apCloseX.onclick = () => {
+    if (typeof closeAddProductModal === 'function') closeAddProductModal();
+    else safeClose('addProductModal');
+  };
+  const apClose2 = get('apCloseBtn2');
+  if (apClose2) apClose2.onclick = () => {
+    if (typeof closeAddProductModal === 'function') closeAddProductModal();
+    else safeClose('addProductModal');
+  };
+
+  // Add Product — backdrop click to close
+  const addProductModal = get('addProductModal');
+  if (addProductModal && addProductModal.dataset.backdropBound !== '1') {
+    addProductModal.dataset.backdropBound = '1';
+    addProductModal.addEventListener('click', function(e) {
+      if (e.target === addProductModal) {
+        if (typeof closeAddProductModal === 'function') closeAddProductModal();
+        else safeClose('addProductModal');
+      }
+    });
+  }
+
+  // Update Product — close buttons handled in bindUpdateProductModal
+  // (that binder owns the update modal's close wiring)
+
+  // ============================================================
+  // 3. GLOBAL ESC handler — ONE place, closes the topmost modal
+  // ============================================================
+  if (!document.body.dataset.escBound) {
+    document.body.dataset.escBound = '1';
+    document.addEventListener('keydown', function(e) {
+      if (e.key !== 'Escape') return;
+      const openModals = document.querySelectorAll('.modal-overlay.show');
+      if (openModals.length === 0) return;
+
+      // Close the topmost modal by calling its dedicated close handler
+      // (which does proper cleanup: body scroll, state reset, home reload)
+      const top = openModals[openModals.length - 1];
+      const id = top.id;
+
+      switch (id) {
+        case 'addProductModal':
+          if (typeof closeAddProductModal === 'function') closeAddProductModal();
+          else safeClose('addProductModal');
+          break;
+        case 'createAccountModal':
+          safeClose('createAccountModal');
+          break;
+        case 'updateProductModal':
+          if (typeof closeUpdateProductModal === 'function') closeUpdateProductModal();
+          else safeClose('updateProductModal');
+          break;
+        case 'productDetailModal':
+          if (typeof closeProductDetail === 'function') closeProductDetail();
+          else safeClose('productDetailModal');
+          break;
+        case 'upConfirmModal':
+          if (typeof closeUpConfirmModal === 'function') closeUpConfirmModal();
+          else safeClose('upConfirmModal');
+          break;
+        case 'upResultModal':
+          if (typeof closeUpResultModal === 'function') closeUpResultModal();
+          else safeClose('upResultModal');
+          break;
+        case 'upDeleteModal':
+          if (typeof closeDeleteConfirmModal === 'function') closeDeleteConfirmModal();
+          else safeClose('upDeleteModal');
+          break;
+        case 'adminGateModal':
+          safeClose('adminGateModal');
+          break;
+        case 'adminClientsModal':
+          safeClose('adminClientsModal');
+          break;
+        default:
+          top.classList.remove('show');
+      }
+    });
+  }
+
+  // ============================================================
+  // 4. Create Account — form submit
+  // ============================================================
+  const caCreate = get('caCreateBtn');
+  if (caCreate) caCreate.onclick = () => {
+    const username = get('caUsername') ? get('caUsername').value.trim() : '';
+    const email    = get('caEmail') ? get('caEmail').value.trim() : '';
+    const pass     = get('caPassword') ? get('caPassword').value : '';
+    const pass2    = get('caPassword2') ? get('caPassword2').value : '';
+    const msg      = get('caMsg');
+    if (!msg) return;
+
+    if (!username || !email || !pass) {
+      msg.textContent = 'All fields required.';
+      msg.className = 'msg';
+      return;
+    }
+    if (pass !== pass2) {
+      msg.textContent = 'Passwords do not match.';
+      msg.className = 'msg';
+      return;
+    }
+
+    msg.textContent = 'Creating…';
+    msg.className = 'msg';
+    google.script.run
+      .withSuccessHandler(res => {
+        msg.textContent = res.message;
+        msg.className = 'msg' + (res.success ? ' success' : '');
+        if (res.success) {
+          setTimeout(() => safeClose('createAccountModal'), 1200);
+        }
+      })
+      .withFailureHandler(err => {
+        msg.textContent = 'Error: ' + (err && err.message ? err.message : err);
+        msg.className = 'msg';
+      })
+      .createClient({ username, email, password: pass });
+  };
+
+  // ============================================================
+  // 5. Add Product — password gate + form
+  // ============================================================
+  const apValidate = get('apValidateBtn');
+  if (apValidate) apValidate.onclick = function() {
+    const emailEl = get('apGateEmail');
+    const passEl  = get('apGatePassword');
+    const msgEl   = get('apGateMsg');
+    if (!emailEl || !passEl || !msgEl) return;
+
+    const email = emailEl.value.trim();
+    const password = passEl.value;
+
+    // Reset the permission block before each attempt
+    const permBlock = get('apPermissionBlock');
+    if (permBlock) permBlock.style.display = 'none';
+    msgEl.textContent = 'Validating…';
+    msgEl.className = 'msg';
+
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (!res || !res.success) {
+          msgEl.textContent = (res && res.message) || 'Invalid credentials.';
+          msgEl.className = 'msg';
+          return;
+        }
+
+        // Permission check
+        const permission = String(res.permission || '').toUpperCase();
+        if (permission !== 'YES') {
+          msgEl.textContent = '';
+          msgEl.className = 'msg';
+          if (typeof showPermissionBlock === 'function') showPermissionBlock(email);
+          return;
+        }
+
+        // Permission OK — reveal the form
+        const gate = get('apGate');
+        const form = get('apForm');
+        if (gate) gate.style.display = 'none';
+        if (form) form.style.display = 'block';
+        const userNameEl = get('apUserName');
+        if (userNameEl) userNameEl.textContent = res.username;
+        emailEl.dataset.email = res.email;
+
+        // Populate identity fields (bank/account/WhatsApp)
+        function setIdentityField(el, value) {
+          if (!el) return;
+          var v = (value || '').toString().trim();
+          el.value = v;
+          if (v) {
+            el.disabled = true;
+            el.style.background = '#f5f7fa';
+            el.style.color = '#555';
+            el.style.cursor = 'not-allowed';
+          } else {
+            el.disabled = false;
+            el.style.background = '';
+            el.style.color = '';
+            el.style.cursor = '';
+          }
+        }
+        setIdentityField(get('apBankName'),  res.bankName);
+        setIdentityField(get('apAccountNo'), res.accountNo);
+        setIdentityField(get('apWhatsapp'),  res.whatsappNo);
+
+        if (typeof populateCategoryDropdown === 'function') populateCategoryDropdown();
+      })
+      .withFailureHandler(function(err) {
+        msgEl.textContent = 'Error: ' + (err && err.message ? err.message : err);
+        msgEl.className = 'msg';
+      })
+      .validateClientPassword(email, password);
+  };
+
+  // ---- Enter key on Add Product gate triggers Validate ----
+  ['apGateEmail', 'apGatePassword'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.dataset.enterBound === '1') return;
+    el.dataset.enterBound = '1';
+    el.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' || e.keyCode === 13) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Only fire if the gate is currently visible
+        const gate = document.getElementById('apGate');
+        if (gate && gate.style.display !== 'none') {
+          const validateBtn = document.getElementById('apValidateBtn');
+          if (validateBtn) validateBtn.click();
+        }
+      }
+    });
+  });
+
+  // Add Product — native file input preview fallback
+  // (dropzones handle most of this; this keeps backward-compat for plain inputs)
+  [1, 2, 3].forEach(i => {
+    const input = get('apImg' + i);
+    if (!input) return;
+    if (input.dataset.previewBound === '1') return;
+    input.dataset.previewBound = '1';
+    input.addEventListener('change', e => {
+      const file = e.target.files[0];
+      const prev = get('apPrev' + i);
+      if (!prev) return;
+      if (!file) { prev.classList.remove('show'); return; }
+      if (file.size > 2 * 1024 * 1024) {
+        alert('Image ' + i + ' exceeds 2MB limit.');
+        e.target.value = '';
+        prev.classList.remove('show');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = ev => {
+        prev.src = ev.target.result;
+        prev.classList.add('show');
+      };
+      reader.readAsDataURL(file);
+    });
+  });
+
+  // Add Product — submit
+  const apAdd = get('apAddBtn');
+  if (apAdd) apAdd.onclick = function() {
+    if (typeof addProductHandler === 'function') addProductHandler();
+    else console.error('[bindModals] addProductHandler not defined');
+  };
+
+  // ============================================================
+  // 6. New Category button + inline panel
+  // ============================================================
+  const newCatBtn    = get('apNewCategoryBtn');
+  const newCatPanel  = get('apNewCategoryPanel');
+  const newCatInput  = get('apNewCategory');
+  const newCatSave   = get('apNewCategorySaveBtn');
+  const newCatCancel = get('apNewCategoryCancelBtn');
+  const newCatMsg    = get('apNewCategoryMsg');
+
+  if (newCatBtn && newCatPanel && !newCatBtn.dataset.bound) {
+    newCatBtn.dataset.bound = '1';
+    newCatBtn.onclick = function() {
+      const isHidden = newCatPanel.style.display === 'none' || !newCatPanel.style.display;
+      newCatPanel.style.display = isHidden ? 'block' : 'none';
+      if (isHidden && newCatInput) {
+        newCatInput.value = '';
+        if (newCatMsg) { newCatMsg.textContent = ''; newCatMsg.className = 'msg'; }
+        setTimeout(() => { try { newCatInput.focus(); } catch (e) {} }, 30);
+      }
+    };
+  }
+
+  if (newCatCancel && !newCatCancel.dataset.bound) {
+    newCatCancel.dataset.bound = '1';
+    newCatCancel.onclick = function() {
+      if (newCatPanel) newCatPanel.style.display = 'none';
+      if (newCatInput) newCatInput.value = '';
+      if (newCatMsg) { newCatMsg.textContent = ''; newCatMsg.className = 'msg'; }
+    };
+  }
+
+  if (newCatSave && !newCatSave.dataset.bound) {
+    newCatSave.dataset.bound = '1';
+    newCatSave.onclick = function() {
+      if (!newCatInput) return;
+      const name = newCatInput.value.trim();
+
+      if (!name) {
+        if (newCatMsg) { newCatMsg.textContent = 'Enter a category name.'; newCatMsg.className = 'msg'; }
+        newCatInput.focus();
+        return;
+      }
+      if (name.length > 60) {
+        if (newCatMsg) { newCatMsg.textContent = 'Category name too long (max 60).'; newCatMsg.className = 'msg'; }
+        return;
+      }
+
+      if (newCatMsg) { newCatMsg.textContent = 'Saving…'; newCatMsg.className = 'msg'; }
+      newCatSave.disabled = true;
+      newCatCancel.disabled = true;
+
+      google.script.run
+        .withSuccessHandler(function(res) {
+          newCatSave.disabled = false;
+          newCatCancel.disabled = false;
+
+          if (!res || !res.success) {
+            if (newCatMsg) {
+              newCatMsg.textContent = (res && res.message) || 'Could not save category.';
+              newCatMsg.className = 'msg';
+            }
+            return;
+          }
+
+          // Refresh category dropdowns
+          google.script.run
+            .withSuccessHandler(function(cats) {
+              CURRENT_CATEGORIES = cats || [];
+
+              if (typeof populateCategoryDropdown === 'function') {
+                populateCategoryDropdown();
+              }
+
+              const sel = document.getElementById('apCategory');
+              if (sel) {
+                for (let i = 0; i < sel.options.length; i++) {
+                  if (sel.options[i].value === name) { sel.selectedIndex = i; break; }
+                }
+              }
+
+              const navList = document.getElementById('categoryList');
+              if (navList) {
+                navList.innerHTML = CURRENT_CATEGORIES.length
+                  ? CURRENT_CATEGORIES.map(function(c) {
+                      return '<div data-cat="' + (typeof escapeHtml === 'function' ? escapeHtml(c) : c) + '">' +
+                             (typeof escapeHtml === 'function' ? escapeHtml(c) : c) + '</div>';
+                    }).join('')
+                  : '<div style="padding:10px 16px;color:#888;font-size:.85rem;">No categories yet</div>';
+              }
+
+              if (newCatMsg) {
+                newCatMsg.textContent = res.existed
+                  ? 'Category already existed — selected.'
+                  : 'Category added.';
+                newCatMsg.className = 'msg success';
+              }
+              setTimeout(function() {
+                if (newCatPanel) newCatPanel.style.display = 'none';
+                if (newCatInput) newCatInput.value = '';
+                if (newCatMsg) { newCatMsg.textContent = ''; newCatMsg.className = 'msg'; }
+              }, 900);
+            })
+            .withFailureHandler(function(err) {
+              if (newCatMsg) {
+                newCatMsg.textContent = 'Refresh failed: ' + (err && err.message ? err.message : err);
+                newCatMsg.className = 'msg';
+              }
+            })
+            .getCategories();
+        })
+        .withFailureHandler(function(err) {
+          newCatSave.disabled = false;
+          newCatCancel.disabled = false;
+          if (newCatMsg) {
+            newCatMsg.textContent = 'Error: ' + (err && err.message ? err.message : err);
+            newCatMsg.className = 'msg';
+          }
+        })
+        .addCategory(name);
+    };
+  }
+
+  // ============================================================
+  // 7. ADMIN — gate + clients table
+  // ============================================================
+  const apAdminBtn = get('apAdminBtn');
+  if (apAdminBtn) apAdminBtn.onclick = function() {
+    const ge = get('adminGateEmail');
+    const gp = get('adminGatePassword');
+    const gm = get('adminGateMsg');
+    if (ge) ge.value = '';
+    if (gp) gp.value = '';
+    if (gm) gm.textContent = '';
+    safeOpen('adminGateModal');
+  };
+
+  const adminGateCloseBtn = get('adminGateCloseBtn');
+  if (adminGateCloseBtn) adminGateCloseBtn.onclick = () => safeClose('adminGateModal');
+
+  const adminGateCancelBtn = get('adminGateCancelBtn');
+  if (adminGateCancelBtn) adminGateCancelBtn.onclick = () => safeClose('adminGateModal');
+
+  const adminGateValidateBtn = get('adminGateValidateBtn');
+  if (adminGateValidateBtn) adminGateValidateBtn.onclick = function() {
+    const emailEl = get('adminGateEmail');
+    const passEl  = get('adminGatePassword');
+    const msgEl   = get('adminGateMsg');
+    if (!emailEl || !passEl || !msgEl) return;
+
+    const email = emailEl.value.trim();
+    const password = passEl.value;
+    if (!email || !password) { msgEl.textContent = 'Enter email and password.'; return; }
+
+    msgEl.textContent = 'Validating…';
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (res && res.success) {
+          safeClose('adminGateModal');
+          if (typeof openAdminClientsModal === 'function') openAdminClientsModal();
+        } else {
+          msgEl.textContent = (res && res.message) || 'Invalid credentials.';
+        }
+      })
+      .withFailureHandler(function(err) {
+        msgEl.textContent = 'Error: ' + (err && err.message ? err.message : err);
+      })
+      .adminValidate(email, password);
+  };
+
+  // ---- Enter key on Admin Access gate triggers Validate ----
+  ['adminGateEmail', 'adminGatePassword'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.dataset.enterBound === '1') return;
+    el.dataset.enterBound = '1';
+    el.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' || e.keyCode === 13) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Only fire if the gate is currently visible
+        const gate = document.getElementById('adminGateModal');
+        if (gate && gate.classList.contains('show')) {
+          const validateBtn = document.getElementById('adminGateValidateBtn');
+          if (validateBtn) validateBtn.click();
+        }
+      }
+    });
+  });
+
+  const adminClientsCloseBtn = get('adminClientsCloseBtn');
+  if (adminClientsCloseBtn) adminClientsCloseBtn.onclick = () => safeClose('adminClientsModal');
+
+  // Admin modals — backdrop click
+  const adminGateModalEl = get('adminGateModal');
+  if (adminGateModalEl && adminGateModalEl.dataset.backdropBound !== '1') {
+    adminGateModalEl.dataset.backdropBound = '1';
+    adminGateModalEl.addEventListener('click', function(e) {
+      if (e.target === adminGateModalEl) safeClose('adminGateModal');
+    });
+  }
+  const adminClientsModalEl = get('adminClientsModal');
+  if (adminClientsModalEl && adminClientsModalEl.dataset.backdropBound !== '1') {
+    adminClientsModalEl.dataset.backdropBound = '1';
+    adminClientsModalEl.addEventListener('click', function(e) {
+      if (e.target === adminClientsModalEl) safeClose('adminClientsModal');
+    });
+  }
+
+  console.log('[bindModals] complete');
+}
+
+// /**
+//  * Loads the client list from MyClientDB into the admin table.
+//  * Each row gets a PERMISSION dropdown that auto-saves on change.
+//  */
+// function openAdminClientsModal() {
+//   const modal = document.getElementById('adminClientsModal');
+//   const tbody = document.getElementById('adminClientsTbody');
+//   const msg   = document.getElementById('adminClientsMsg');
+//   if (!modal || !tbody) return;
+
+//   tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">Loading…</td></tr>';
+//   msg.textContent = '';
+//   openModal('adminClientsModal');
+
+//   google.script.run
+//     .withSuccessHandler(function(clients) {
+//       if (!clients || clients.length === 0) {
+//         tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">No clients yet.</td></tr>';
+//         return;
+//       }
+
+//       let html = '';
+//       clients.forEach(function(c, i) {
+//         const safeEmail = escapeHtml(c.email);
+//         const safeName  = escapeHtml(c.username);
+//         const permRaw = String(c.permission || '').trim().toUpperCase();
+//         const perm = (permRaw === 'YES') ? 'YES' : 'NO';
+
+//         html += '<tr>';
+//         html +=   '<td class="admin-sn">' + (i + 1) + '</td>';
+//         html +=   '<td>' + safeName + '</td>';
+//         html +=   '<td class="admin-email">' + safeEmail + '</td>';
+//         html +=   '<td>';
+//         html +=     '<select data-email="' + safeEmail + '" class="admin-perm-select" data-prev="' + perm + '">';
+//         html +=       '<option value="YES"' + (perm === 'YES' ? ' selected' : '') + '>YES</option>';
+//         html +=       '<option value="NO"'  + (perm === 'NO'  ? ' selected' : '') + '>NO</option>';
+//         html +=     '</select>';
+//         html +=   '</td>';
+//         html += '</tr>';
+//       });
+
+//       tbody.innerHTML = html;
+
+//       tbody.querySelectorAll('.admin-perm-select').forEach(function(sel) {
+//         sel.addEventListener('change', function() {
+//           const email = sel.getAttribute('data-email');
+//           const value = sel.value;
+//           const prev  = sel.getAttribute('data-prev') || 'NO';
+
+//           sel.disabled = true;
+//           msg.textContent = 'Saving…';
+//           msg.className = 'msg';
+
+//           google.script.run
+//             .withSuccessHandler(function(res) {
+//               sel.disabled = false;
+//               if (res && res.success) {
+//                 msg.textContent = 'Saved: ' + email + ' → ' + value;
+//                 msg.className = 'msg success';
+//                 sel.setAttribute('data-prev', value);
+//                 setTimeout(function() {
+//                   if (msg.textContent.indexOf('Saved:') === 0) msg.textContent = '';
+//                 }, 1500);
+//               } else {
+//                 sel.value = prev || 'NO';
+//                 msg.textContent = (res && res.message) || 'Save failed.';
+//                 msg.className = 'msg';
+//               }
+//             })
+//             .withFailureHandler(function(err) {
+//               sel.disabled = false;
+//               sel.value = prev || 'NO';
+//               msg.textContent = 'Error: ' + (err.message || err);
+//               msg.className = 'msg';
+//             })
+//             .adminSetPermission(email, value);
+//         });
+//       });
+//     })
+//     .withFailureHandler(function(err) {
+//       tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c00;">Error loading clients: ' +
+//         escapeHtml(err.message || String(err)) + '</td></tr>';
+//     })
+//     .adminGetClients();
+// }
+
+function openAdminClientsModal() {
+  const modal = document.getElementById('adminClientsModal');
+  const tbody = document.getElementById('adminClientsTbody');
+  const msg   = document.getElementById('adminClientsMsg');
+  const filterInput = document.getElementById('adminClientsFilter');
+  const filterClear = document.getElementById('adminClientsFilterClear');
+  if (!modal || !tbody) return;
+
+  // Reset UI
+  tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">Loading…</td></tr>';
+  if (msg) msg.textContent = '';
+  if (filterInput) {
+    filterInput.value = '';
+    filterInput.classList.remove('has-value');
+  }
+
+  modal.classList.add('show');
+
+  google.script.run
+    .withSuccessHandler(function(clients) {
+      // Cache the full list
+      window.__adminClientsCache = clients || [];
+
+      if (!clients || clients.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">No clients yet.</td></tr>';
+        return;
+      }
+
+      // Render full list
+      renderAdminClientsTable('');
+
+      // ── Wire filter input ──
+      if (filterInput && filterInput.dataset.filterBound !== '1') {
+        filterInput.dataset.filterBound = '1';
+
+        filterInput.addEventListener('input', function() {
+          const q = filterInput.value.trim();
+          filterInput.classList.toggle('has-value', q.length > 0);
+          renderAdminClientsTable(q);
+        });
+
+        // Enter key in filter — just keep filtering, no submit
+        filterInput.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter' || e.keyCode === 13) {
+            e.preventDefault();
+            // Enter clears focus but keeps the filter applied
+            filterInput.blur();
+          }
+        });
+      }
+
+      // ── Wire clear button ──
+      if (filterClear && filterClear.dataset.filterBound !== '1') {
+        filterClear.dataset.filterBound = '1';
+        filterClear.onclick = function() {
+          if (filterInput) {
+            filterInput.value = '';
+            filterInput.classList.remove('has-value');
+            filterInput.focus();
+          }
+          renderAdminClientsTable('');
+        };
+      }
+    })
+    .withFailureHandler(function(err) {
+      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c00;">Error loading clients: ' +
+        escapeHtml(err.message || String(err)) + '</td></tr>';
+    })
+    .adminGetClients();
+}
+
+/**
+ * Renders the clients table filtered by email substring.
+ * Reads from window.__adminClientsCache (set by openAdminClientsModal).
+ * @param {string} filterText - substring to match against email (case-insensitive)
+ */
+function renderAdminClientsTable(filterText) {
+  const tbody = document.getElementById('adminClientsTbody');
+  const msg   = document.getElementById('adminClientsMsg');
+  if (!tbody) return;
+
+  const clients = window.__adminClientsCache || [];
+  const q = String(filterText || '').trim().toLowerCase();
+
+  // Filter by email (case-insensitive substring match)
+  const filtered = q
+    ? clients.filter(function(c) {
+        return String(c.email || '').toLowerCase().indexOf(q) !== -1;
+      })
+    : clients.slice();
+
+  // No clients at all
+  if (clients.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">No clients yet.</td></tr>';
+    if (msg) { msg.textContent = ''; msg.className = 'msg'; }
+    return;
+  }
+
+  // Filter applied but no matches
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888;">' +
+      'No clients match "' + escapeHtml(filterText) + '".</td></tr>';
+    if (msg) { msg.textContent = ''; msg.className = 'msg'; }
+    return;
+  }
+
+  // Build the table rows
+  let html = '';
+  filtered.forEach(function(c, i) {
+    const safeEmail = escapeHtml(c.email);
+    const safeName  = escapeHtml(c.username);
+    const permRaw = String(c.permission || '').trim().toUpperCase();
+    const perm = (permRaw === 'YES') ? 'YES' : 'NO';
+
+    // Use the position in the FULL list for the SN column (stable numbering)
+    const originalIndex = clients.findIndex(function(x) {
+      return String(x.email).toLowerCase() === String(c.email).toLowerCase();
+    });
+    const sn = originalIndex >= 0 ? originalIndex + 1 : i + 1;
+
+    html += '<tr>';
+    html +=   '<td class="admin-sn">' + sn + '</td>';
+    html +=   '<td>' + safeName + '</td>';
+    html +=   '<td class="admin-email">' + safeEmail + '</td>';
+    html +=   '<td>';
+    html +=     '<select data-email="' + safeEmail + '" class="admin-perm-select" data-prev="' + perm + '">';
+    html +=       '<option value="YES"' + (perm === 'YES' ? ' selected' : '') + '>YES</option>';
+    html +=       '<option value="NO"'  + (perm === 'NO'  ? ' selected' : '') + '>NO</option>';
+    html +=     '</select>';
+    html +=   '</td>';
+    html += '</tr>';
+  });
+
+  tbody.innerHTML = html;
+
+  // Update msg with filter status
+  if (msg) {
+    if (q) {
+      msg.textContent = 'Showing ' + filtered.length + ' of ' + clients.length + ' clients matching "' + filterText + '".';
+      msg.className = 'msg';
+    } else {
+      msg.textContent = 'Showing all ' + clients.length + ' clients.';
+      msg.className = 'msg';
+    }
+  }
+
+  // Wire permission dropdowns (existing behavior)
+  tbody.querySelectorAll('.admin-perm-select').forEach(function(sel) {
+    sel.addEventListener('change', function() {
+      const email = sel.getAttribute('data-email');
+      const value = sel.value;
+      const prev  = sel.getAttribute('data-prev') || 'NO';
+
+      sel.disabled = true;
+      if (msg) { msg.textContent = 'Saving…'; msg.className = 'msg'; }
+
+      google.script.run
+        .withSuccessHandler(function(res) {
+          sel.disabled = false;
+          if (res && res.success) {
+            if (msg) {
+              msg.textContent = 'Saved: ' + email + ' → ' + value;
+              msg.className = 'msg success';
+            }
+            sel.setAttribute('data-prev', value);
+
+            // Also update the cached clients so re-filtering shows correct state
+            if (window.__adminClientsCache) {
+              window.__adminClientsCache.forEach(function(c) {
+                if (String(c.email).toLowerCase() === String(email).toLowerCase()) {
+                  c.permission = value;
+                }
+              });
+            }
+
+            setTimeout(function() {
+              if (msg && msg.textContent.indexOf('Saved:') === 0) {
+                msg.textContent = '';
+                msg.className = 'msg';
+              }
+            }, 1500);
+          } else {
+            sel.value = prev || 'NO';
+            if (msg) {
+              msg.textContent = (res && res.message) || 'Save failed.';
+              msg.className = 'msg';
+            }
+          }
+        })
+        .withFailureHandler(function(err) {
+          sel.disabled = false;
+          sel.value = prev || 'NO';
+          if (msg) {
+            msg.textContent = 'Error: ' + (err && err.message ? err.message : err);
+            msg.className = 'msg';
+          }
+        })
+        .adminSetPermission(email, value);
+    });
+  });
+}
+
+/**
+ * Shows the "not permitted" block with a WhatsApp deep-link to the admin.
+ * Admin number: +234 806 264 2624 (E.164 without '+': 2348062642624)
+ */
+function showPermissionBlock(email) {
+  const block = document.getElementById('apPermissionBlock');
+  const link  = document.getElementById('apWhatsAppAdminLink');
+  if (!block || !link) return;
+
+  const adminNumber = '2348062642624';
+  const msg = 'Hi Admin, my account (' + (email || 'unknown') +
+              ') is not permitted to add products on FEMILA. Please grant access.';
+  link.href = 'https://wa.me/' + adminNumber + '?text=' + encodeURIComponent(msg);
+
+  block.style.display = 'block';
+
+  // Focus the chip for keyboard users
+  try { link.focus(); } catch (e) {}
+}
+
+/**
+ * Opens the Add Product modal in its initial (password gate) state.
+ */
+function openAddProductModal() {
+  const modal = document.getElementById('addProductModal');
+  if (!modal) return;
+
+  document.getElementById('apGate').style.display = 'block';
+  document.getElementById('apForm').style.display = 'none';
+
+  // Reset identity fields to neutral state on modal open.
+  // The validate handler will re-populate and lock them if clientDB has values.
+  ['apBankName','apAccountNo','apWhatsapp'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) {
+      el.value = '';
+      el.disabled = false;
+      el.style.background = '';
+      el.style.color = '';
+      el.style.cursor = '';
+    }
+  });
+
+  document.getElementById('apGateMsg').textContent = '';
+  document.getElementById('apGateEmail').value = '';
+  document.getElementById('apGatePassword').value = '';
+  document.getElementById('apMsg').textContent = '';
+
+  // ── Hide the permission block on every modal open ──
+  const permBlock = document.getElementById('apPermissionBlock');
+  if (permBlock) permBlock.style.display = 'none';
+
+  ['apBankName','apAccountNo','apWhatsapp',
+   'apProductName','apDescription','apPrice'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+
+  // Reset quantity to default of 1
+  var qtyEl = document.getElementById('apQty');
+  if (qtyEl) qtyEl.value = 1;
+
+  // NEW: reset New Category panel
+  const newCatPanel = document.getElementById('apNewCategoryPanel');
+  const newCatInput = document.getElementById('apNewCategory');
+  const newCatMsg   = document.getElementById('apNewCategoryMsg');
+  if (newCatPanel) newCatPanel.style.display = 'none';
+  if (newCatInput) newCatInput.value = '';
+  if (newCatMsg) { newCatMsg.textContent = ''; newCatMsg.className = 'msg'; }
+
+  [1,2,3].forEach(function(i) {
+    var inp = document.getElementById('apImg' + i);
+    var prev = document.getElementById('apPrev' + i);
+    var zone = document.getElementById('apDrop' + i);
+    if (inp) inp.value = '';
+    if (prev) { prev.src = ''; prev.classList.remove('show'); }
+    if (zone) {
+      zone.classList.remove('has-image', 'dragover');
+      delete zone.dataset.base64;
+    }
+  });
+  window.__activeDropSlot = null;
+
+  bindImageDropzones(); 
+  openModal('addProductModal');
+}
+
+/**
+ * Closes the Add Product modal from any state.
+ */
+function closeAddProductModal() {
+  const modal = document.getElementById('addProductModal');
+  if (!modal) return;
+  if (!modal.classList.contains('show')) return;   // already closed
+  modal.classList.remove('show');
+
+  // Restore body scroll
+  document.body.style.overflow = '';
+  document.body.style.position = '';
+  document.body.style.width = '';
+  document.body.style.height = '';
+
+  // Hide footer the moment the close button is clicked
+  if (typeof hideFooter === 'function') hideFooter();
+
+  // Navigate to the Products page (not Home)
+  if (typeof loadAllProducts === 'function') {
+    // loadAllProducts();
+
+    // Navigate to the Products page (not Home)
+    setActiveNav('products');   // ← ADD: immediate highlight
+    if (typeof loadAllProducts === 'function') {
+      loadAllProducts();
+    }
+  } else if (typeof loadHome === 'function') {
+    // Fallback if loadAllProducts isn't available
+    loadHome();
+  }
+}
+
+function populateCategoryDropdown() {
+  const sel = document.getElementById('apCategory');
+  if (!sel) return;
+  sel.innerHTML = CURRENT_CATEGORIES.length
+    ? CURRENT_CATEGORIES.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')
+    : '<option value="">— add a new category below —</option>';
+}
+
+function addProductHandler() {
+  const email     = document.getElementById('apGateEmail').dataset.email;
+  const bankName  = document.getElementById('apBankName').value.trim();
+  const accountNo = document.getElementById('apAccountNo').value.trim();
+  const whatsapp  = document.getElementById('apWhatsapp').value.trim();
+  const category  = (document.getElementById('apCategory').value || '').trim();
+  const name        = document.getElementById('apProductName').value.trim();
+  const description = document.getElementById('apDescription').value.trim();
+  const price       = document.getElementById('apPrice').value;
+  const qty         = document.getElementById('apQty').value;
+  const msg         = document.getElementById('apMsg');
+
+  // ---- Validation ----
+  if (!name || !price || !category) {
+    msg.textContent = 'Name, price and category required.';
+    msg.className = 'msg';
+    return;
+  }
+  if (!whatsapp) {
+    msg.textContent = 'WhatsApp number required for product cards.';
+    msg.className = 'msg';
+    return;
+  }
+
+  // ---- Save payment info (fire-and-forget; server upserts into clientDB) ----
+  google.script.run.updateClientPaymentInfo(email, bankName, accountNo, whatsapp);
+
+  // ---- Read the three image files or dropzone base64s ----
+  const readers = [1, 2, 3].map(function(i) {
+    return new Promise(function(resolve) {
+      // Priority 1: base64 stored by dropzone (covers drop, paste, click-browse)
+      var zone = document.getElementById('apDrop' + i);
+      if (zone && zone.dataset.base64) {
+        return resolve(zone.dataset.base64);
+      }
+      // Priority 2: native file input
+      var input = document.getElementById('apImg' + i);
+      if (input && input.files && input.files[0]) {
+        var r = new FileReader();
+        r.onload = function(e) { resolve(e.target.result); };
+        r.onerror = function() { resolve(''); };
+        r.readAsDataURL(input.files[0]);
+        return;
+      }
+      // No image for this slot
+      resolve('');
+    });
+  });
+
+  Promise.all(readers).then(function(images) {
+    msg.textContent = 'Uploading…';
+    msg.className = 'msg';
+
+    google.script.run
+      .withSuccessHandler(function(res) {
+        msg.textContent = res.message;
+        msg.className = 'msg' + (res.success ? ' success' : '');
+        if (res.success) {
+
+          // ── Refresh categories so the dropdown includes any new ones ──
+          if (typeof loadCategories === 'function') loadCategories();
+
+          // // ── Refresh the Home page in the background ──
+          // // (so when the user later closes the modal, the list is already fresh)
+          // if (typeof loadHome === 'function') loadHome();
+
+          // ── Reset the form so the user can add another product ──
+          resetAddProductFormAfterSuccess();
+        }
+      })
+      .withFailureHandler(function(err) {
+        msg.textContent = 'Error: ' + err.message;
+        msg.className = 'msg';
+      })
+      .addProduct({
+        email: email,
+        whatsapp: whatsapp,
+        category: category,
+        name: name,
+        description: description,
+        price: price,
+        qty: qty,
+        images: images
+      });
+  }).catch(function(err) {
+    msg.textContent = 'Image read failed: ' + err.message;
+    msg.className = 'msg';
+  });
+}
+
+/**
+ * Resets the Add Product form after a successful save.
+ * - Clears product-specific fields (name, description, price, images, qty)
+ * - KEEPS bank/account/WhatsApp filled (client identity) and DISABLES them
+ *   so the user cannot accidentally change them mid-session.
+ * - Modal stays open; user can add another product immediately.
+ */
+function resetAddProductFormAfterSuccess() {
+  // ── 1. Clear product-specific fields only ──
+  ['apProductName','apDescription','apPrice'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+
+  // ── 2. Reset qty to default 1 ──
+  var qtyEl = document.getElementById('apQty');
+  if (qtyEl) qtyEl.value = 1;
+
+  // ── 3. Reset category dropdown to first option ──
+  var catSel = document.getElementById('apCategory');
+  if (catSel && catSel.options.length > 0) catSel.selectedIndex = 0;
+
+  // ── 4. Hide new-category panel ──
+  var newCatPanel = document.getElementById('apNewCategoryPanel');
+  var newCatInput = document.getElementById('apNewCategory');
+  var newCatMsg = document.getElementById('apNewCategoryMsg');
+  if (newCatPanel) newCatPanel.style.display = 'none';
+  if (newCatInput) newCatInput.value = '';
+  if (newCatMsg) { newCatMsg.textContent = ''; newCatMsg.className = 'msg'; }
+
+
+  // ── 5. Clear image previews + dropzones ──
+  [1, 2, 3].forEach(function(i) {
+    var inp = document.getElementById('apImg' + i);
+    var prev = document.getElementById('apPrev' + i);
+    var drop = document.getElementById('apDrop' + i);
+    if (inp) inp.value = '';
+    if (prev) { prev.src = ''; prev.classList.remove('show'); }
+    if (drop) {
+      drop.classList.remove('has-image', 'dragover');
+      delete drop.dataset.base64;
+    }
+  });
+  window.__activeDropSlot = null; 
+
+  // ── 6. KEEP bank/account/WhatsApp values; lock the ones that have values ──
+  ['apBankName','apAccountNo','apWhatsapp'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) {
+      var v = (el.value || '').trim();
+      if (v) {
+        el.disabled = true;
+        el.style.background = '#f5f7fa';
+        el.style.color = '#555';
+        el.style.cursor = 'not-allowed';
+      } else {
+        // Empty — keep editable so user can fill it in for the next product
+        el.disabled = false;
+        el.style.background = '';
+        el.style.color = '';
+        el.style.cursor = '';
+      }
+    }
+  });
+
+  // ── 7. Keep the form visible (user is still validated) ──
+  var gate = document.getElementById('apGate');
+  var form = document.getElementById('apForm');
+  if (gate) gate.style.display = 'none';
+  if (form) form.style.display = 'block';
+
+  // ── 8. Clear the message after 3s so it doesn't linger ──
+  var msg = document.getElementById('apMsg');
+  if (msg) {
+    var originalText = msg.textContent;
+    setTimeout(function() {
+      if (msg.textContent === originalText) {
+        msg.textContent = '';
+        msg.className = 'msg';
+      }
+    }, 3000);
+  }
+}
+
+/**
+ * Adds a fade-out gradient on the right edge of each scrollable nav strip
+ * when there's more content to scroll. Removes it once the user reaches the end.
+ */
+function attachNavScrollHints() {
+  const nav = document.getElementById('topNav');
+  if (!nav) return;
+
+  function update() {
+    if (window.innerWidth > 768) {
+      nav.style.maskImage = '';
+      nav.style.webkitMaskImage = '';
+      return;
+    }
+    const remaining = nav.scrollWidth - nav.clientWidth - nav.scrollLeft;
+    const mask = remaining > 8
+      ? 'linear-gradient(to right, #000 85%, transparent 100%)'
+      : '';
+    nav.style.maskImage = mask;
+    nav.style.webkitMaskImage = mask;
+  }
+
+  nav.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  update();
+}
+
+/* ============================================================
+   UPDATE PRODUCT MODAL — v2
+   ============================================================ */
+const UP_STATE = {
+  email: '',
+  productId: '',                // set from selected category's first product
+  productsInCategory: [],       // summaries for the current category
+  currentImages: { image1: '', image2: '', image3: '' },
+  pendingImages: {}             // undefined=no change, ''=clear, 'base64...'=new
+};
+
+function bindUpdateProductModal() {
+  const modal = document.getElementById('updateProductModal');
+  if (!modal) return;
+  if (modal.dataset.bound === '1') return;
+  modal.dataset.bound = '1';
+
+  const get = function(id) { return document.getElementById(id); };
+
+  // ---- Open ----
+  const openBtn = get('openUpdateProductBtn');
+  if (openBtn) openBtn.onclick = openUpdateProductModal;
+
+  // ---- Close ----
+  ['upCloseBtnX', 'upCloseBtn', 'upGateCloseBtn'].forEach(function(id) {
+    const b = get(id);
+    if (b) b.onclick = closeUpdateProductModal;
+  });
+  modal.addEventListener('click', function(e) {
+    if (e.target === modal) closeUpdateProductModal();
+  });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && modal.classList.contains('show')) {
+      closeUpdateProductModal();
+    }
+  });
+
+  // ---- Validate password ----
+  const validateBtn = get('upValidateBtn');
+  if (validateBtn) validateBtn.onclick = function() {
+    const email = get('upGateEmail').value.trim();
+    const password = get('upGatePassword').value;
+    const msg = get('upGateMsg');
+
+    if (!email || !password) { msg.textContent = 'Enter email and password.'; return; }
+    msg.textContent = 'Validating…';
+
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (!res || !res.success) {
+          msg.textContent = (res && res.message) || 'Invalid credentials.';
+          return;
+        }
+        msg.textContent = '';
+        UP_STATE.email = res.email;
+        get('upUserName').textContent = res.username;
+
+        get('upGate').style.display = 'none';
+        get('upEditor').style.display = 'block';
+
+        populateUpCurrentCategories(res.categories || []);
+      })
+      .withFailureHandler(function(err) {
+        msg.textContent = 'Error: ' + (err.message || err);
+      })
+      .updateValidateClient(email, password);
+  };
+
+  // ---- Enter key on Update Product gate triggers Validate ----
+  ['upGateEmail', 'upGatePassword'].forEach(function(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.dataset.enterBound === '1') return;
+    el.dataset.enterBound = '1';
+    el.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' || e.keyCode === 13) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Only fire if the gate is currently visible
+        const gate = document.getElementById('upGate');
+        if (gate && gate.style.display !== 'none') {
+          const validateBtn = document.getElementById('upValidateBtn');
+          if (validateBtn) validateBtn.click();
+        }
+      }
+    });
+  });
+
+  // ---- Category change → refetch products ----
+  const curCatSel = get('upCurrentCategory');
+  if (curCatSel) curCatSel.onchange = function() {
+    loadUpProducts(curCatSel.value);
+  };
+
+  // ---- Product List dropdown change → load selected product ----
+  var productListSelect = get('upProductListSelect');
+  if (productListSelect) {
+    productListSelect.onchange = function() {
+      var selectedId = productListSelect.value;
+      if (!selectedId) return;
+
+      // Find the product in UP_STATE
+      var p = UP_STATE.productsInCategory.find(function(x) {
+        return x.productId === selectedId;
+      });
+      if (!p) return;
+
+      // Update UP_STATE
+      UP_STATE.productId = p.productId;
+
+      // Prefill Product (current) text input
+      var textInput = document.getElementById('upCurrentProductText');
+      var priceInput = document.getElementById('upCurrentProductPrice');
+      var descInput  = document.getElementById('upDescription');
+      if (textInput)  textInput.value = p.name || '';
+      if (priceInput) priceInput.value = p.price || 0;
+      if (descInput)  descInput.value = p.description || '';
+
+      // Prefill image previews
+      if (typeof prefillUpPreviews === 'function') prefillUpPreviews(p);
+    };
+  }
+
+  // ---- Product text change → try to match to a loaded product ----
+  // const prodText = get('upCurrentProductText');
+  // if (prodText) {
+  //   prodText.addEventListener('input', function() {
+  //     const q = prodText.value.trim();
+  //     if (!q) return;
+  //     const match = UP_STATE.productsInCategory.find(function(p) {
+  //       return p.name.toLowerCase() === q.toLowerCase();
+  //     });
+  //     if (match) {
+  //       // Found an exact match — update productId + prefill price/desc/images
+  //       if (UP_STATE.productId !== match.productId) {
+  //         UP_STATE.productId = match.productId;
+  //         get('upCurrentProductPrice').value = match.price || 0;
+  //         get('upDescription').value = match.description || '';
+  //         prefillUpPreviews(match);
+  //       }
+  //     }
+  //     // No match → leave values as-is; user is entering a new name
+  //   });
+  // }
+
+  const prodText = get('upCurrentProductText');
+  if (prodText) {
+    prodText.addEventListener('input', function() {
+      const q = prodText.value.trim();
+      if (!q) {
+        // Clear the dropdown when input is empty
+        var pls = document.getElementById('upProductListSelect');
+        if (pls) pls.value = '';
+        return;
+      }
+      const match = UP_STATE.productsInCategory.find(function(p) {
+        return p.name.toLowerCase() === q.toLowerCase();
+      });
+      if (match && match.productId !== UP_STATE.productId) {
+        UP_STATE.productId = match.productId;
+        get('upCurrentProductPrice').value = match.price || 0;
+        get('upDescription').value = match.description || '';
+        prefillUpPreviews(match);
+
+        // Sync the Product List dropdown
+        var pls2 = document.getElementById('upProductListSelect');
+        if (pls2) pls2.value = match.productId;
+      }
+    });
+  }
+
+  // ---- Image file pickers ----
+  [1, 2, 3].forEach(function(i) {
+    const input = get('upImg' + i);
+    if (!input) return;
+    input.addEventListener('change', function(e) {
+      const file = e.target.files[0];
+      const prev = get('upPrev' + i);
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        alert('Image ' + i + ' exceeds 2MB.');
+        e.target.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = function(ev) {
+        prev.src = ev.target.result;
+        prev.classList.remove('up-empty');
+        UP_STATE.pendingImages['image' + i] = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  });
+
+  // ---- Clear buttons ----
+  document.querySelectorAll('#updateProductModal .up-clear-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      const slot = btn.getAttribute('data-slot');
+      UP_STATE.pendingImages['image' + slot] = '';
+      const prev = document.getElementById('upPrev' + slot);
+      if (prev) { prev.removeAttribute('src'); prev.classList.add('up-empty'); }
+      const inp = document.getElementById('upImg' + slot);
+      if (inp) inp.value = '';
+      btn.classList.add('up-armed');
+      btn.textContent = 'Cleared ✓';
+      setTimeout(function() {
+        btn.classList.remove('up-armed');
+        btn.textContent = 'Clear';
+      }, 1200);
+    });
+  });
+
+  // ---- Submit ----
+  const updateBtn = get('upUpdateBtn');
+  if (updateBtn) updateBtn.onclick = submitUpdateProduct;
+
+  // ---- Inline confirm panel (inside the update modal) ----
+  var inlinePanel = get('upInlineConfirm');
+  if (inlinePanel && inlinePanel.dataset.bound !== '1') {
+    inlinePanel.dataset.bound = '1';
+
+    // Cancel button
+    var inlineCancel = get('upInlineCancelBtn');
+    if (inlineCancel) inlineCancel.onclick = hideInlineConfirm;
+
+    // × close
+    var inlineCloseX = get('upInlineCloseX');
+    if (inlineCloseX) inlineCloseX.onclick = hideInlineConfirm;
+
+    // Yes button
+    var inlineYes = get('upInlineYesBtn');
+    if (inlineYes) inlineYes.onclick = doSubmitUpdateProduct;
+
+    // Click on the dim backdrop (outside the box) closes it
+    inlinePanel.addEventListener('click', function(e) {
+      if (e.target === inlinePanel) hideInlineConfirm();
+    });
+
+    // ESC closes the inline panel (only when it's visible)
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape' && inlinePanel.style.display !== 'none') {
+        hideInlineConfirm();
+      }
+    });
+  }
+
+  // ---- Result modal ----
+  const rm = get('upResultModal');
+  if (rm) {
+    if (rm.dataset.bound === '1') return;
+    rm.dataset.bound = '1';
+
+    ['upResultCloseX', 'upResultOkBtn'].forEach(function(id) {
+      const b = get(id);
+      if (b) b.onclick = closeUpResultModal;
+    });
+    rm.addEventListener('click', function(e) {
+      if (e.target === rm) closeUpResultModal();
+    });
+  }
+
+  // ---- ESC closes confirm + result ----
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape') return;
+    const c = get('upConfirmModal');
+    const r = get('upResultModal');
+    if (c && c.classList.contains('show')) closeUpConfirmModal();
+    if (r && r.classList.contains('show')) closeUpResultModal();
+  });
+
+  // ---- Delete Product button ----
+  var deleteBtn = get('upDeleteProductBtn');
+  if (deleteBtn) {
+    deleteBtn.onclick = function() {
+      if (!UP_STATE.productId) return;
+      openDeleteConfirmModal();
+    };
+  }
+
+  // ---- Delete confirmation modal ----
+  var delModal = get('upDeleteModal');
+  if (delModal) {
+    if (delModal.dataset.bound === '1') return;
+    delModal.dataset.bound = '1';
+
+    ['upDeleteCloseX', 'upDeleteCancelBtn'].forEach(function(id) {
+      var b = get(id);
+      if (b) b.onclick = closeDeleteConfirmModal;
+    });
+    delModal.addEventListener('click', function(e) {
+      if (e.target === delModal) closeDeleteConfirmModal();
+    });
+
+    var confirmBtn = get('upDeleteConfirmBtn');
+    if (confirmBtn) confirmBtn.onclick = doDeleteProduct;
+  }
+
+  // ESC closes delete modal
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && delModal && delModal.classList.contains('show')) {
+      closeDeleteConfirmModal();
+    }
+  });
+
+  // ---- Bind Update Product dropzones (using the new callback) ----
+  // (bindImageDropzones in init() already bound base handlers,
+  //  but we re-run with the callback to wire the pending state)
+  // bindImageDropzones('up', function(slot, base64) {
+  //   UP_STATE.pendingImages['image' + slot] = base64;
+  //   console.log('[up] image ' + slot + ' loaded, pendingImages:', Object.keys(UP_STATE.pendingImages));
+  // });
+
+  // Register the Update-specific callback for image loads
+  window.__upImageCallback = function(slot, base64) {
+    UP_STATE.pendingImages['image' + slot] = base64;
+  };
+}
+
+/* ---------- Helpers ---------- */
+
+function hideInlineConfirm() {
+  var panel = document.getElementById('upInlineConfirm');
+  if (panel) panel.style.display = 'none';
+}
+
+// /* ============================================================
+//    IMAGE DROPZONE — handles click, drag, drop, paste per slot
+//    ============================================================ */
+/**
+ * Binds drag/drop/paste/click behavior to a set of dropzones.
+ *
+ * @param {string} prefix - 'ap' for Add Product, 'up' for Update Product
+ * @param {function} onImageLoaded - optional callback fired when an image loads
+ *                                   Called with (slot, base64DataUrl)
+ */
+function bindImageDropzones(prefix, onImageLoaded) {
+  prefix = prefix || 'ap';
+  var slots = [1, 2, 3];
+  var MAX_BYTES = 2 * 1024 * 1024;
+
+  slots.forEach(function(slot) {
+    var zone = document.getElementById(prefix + 'Drop' + slot);
+    var input = document.getElementById(prefix + 'Img' + slot);
+    var prev = document.getElementById(prefix + 'Prev' + slot);
+    if (!zone || !input || !prev) return;
+
+    var clearBtn = zone.querySelector('.clear-preview-btn');
+
+    // Avoid re-binding — use setAttribute because dataset keys can't contain dashes
+    var bindAttr = 'data-' + prefix + '-drop-bound-' + slot;
+    if (zone.getAttribute(bindAttr) === '1') return;
+    zone.setAttribute(bindAttr, '1');
+
+    // ---- Click anywhere on zone → open picker ----
+    zone.addEventListener('click', function(e) {
+      if (clearBtn && (e.target === clearBtn || clearBtn.contains(e.target))) return;
+      if (e.target === input) return;
+      input.click();
+      window.__activeDropSlot = prefix + '-' + slot;
+    });
+
+    // ---- "Choose File" button ----
+    var pickBtn = zone.querySelector('.pick-file-btn');
+    if (pickBtn) {
+      pickBtn.addEventListener('click', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        input.click();
+        window.__activeDropSlot = prefix + '-' + slot;
+      });
+    }
+
+    // ---- File input change ----
+    input.addEventListener('change', function() {
+      var file = input.files && input.files[0];
+      if (file) loadFileIntoSlot(prefix, slot, file, onImageLoaded);
+    });
+
+    // ---- Drag & drop ----
+    zone.addEventListener('dragover', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.add('dragover');
+    });
+    zone.addEventListener('dragleave', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove('dragover');
+    });
+    zone.addEventListener('drop', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove('dragover');
+      var dt = e.dataTransfer;
+      if (!dt || !dt.files || !dt.files.length) return;
+      var file = dt.files[0];
+      if (!file.type || file.type.indexOf('image/') !== 0) {
+        showDropError(zone, 'Please drop an image file.');
+        return;
+      }
+      loadFileIntoSlot(prefix, slot, file, onImageLoaded);
+    });
+
+    // ---- Paste (Ctrl+V) ----
+    document.addEventListener('paste', function(e) {
+      var modalId = prefix === 'ap' ? 'addProductModal' : 'updateProductModal';
+      var modal = document.getElementById(modalId);
+      if (!modal || !modal.classList.contains('show')) return;
+      if (window.__activeDropSlot !== prefix + '-' + slot) return;
+
+      var items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].type && items[i].type.indexOf('image/') === 0) {
+          e.preventDefault();
+          var file = items[i].getAsFile();
+          if (file) loadFileIntoSlot(prefix, slot, file, onImageLoaded);
+          return;
+        }
+      }
+    });
+
+    // ---- Clear button ----
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetSlot(prefix, slot);
+      });
+    }
+  });
+
+  // ============ Helpers (scoped to this invocation) ============
+
+  function loadFileIntoSlot(p, slot, file, cb) {
+    var zone = document.getElementById(p + 'Drop' + slot);
+    var input = document.getElementById(p + 'Img' + slot);
+    var prev = document.getElementById(p + 'Prev' + slot);
+    if (!file) return;
+
+    if (file.type && file.type.indexOf('image/') !== 0) {
+      showDropError(zone, 'Not an image file.');
+      return;
+    }
+    if (file.size > MAX_BYTES) {
+      showDropError(zone, 'Image exceeds 2MB.');
+      if (input) input.value = '';
+      return;
+    }
+
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      // ── 1. Update the preview image ──
+      if (prev) {
+        prev.src = ev.target.result;
+        prev.classList.add('show');
+      }
+      // ── 2. Update the dropzone state ──
+      if (zone) {
+        zone.classList.add('has-image');
+        zone.dataset.base64 = ev.target.result;
+        // Also store on the parent .up-img-slot (used by Update Product submit)
+        var slotParent = zone.closest('.up-img-slot') || zone.parentElement;
+        if (slotParent) slotParent.dataset.base64 = ev.target.result;
+      }
+
+      // ── 3. Call the local callback (passed to bindImageDropzones) ──
+      if (typeof cb === 'function') cb(slot, ev.target.result);
+      // ── 4. Notify the global callback (Update Product state sync) ──
+      // Fires LAST, after DOM + dataset are fully updated
+      if (window['__' + p + 'ImageCallback'] && typeof window['__' + p + 'ImageCallback'] === 'function') {
+        try {
+          window['__' + p + 'ImageCallback'](slot, ev.target.result);
+        } catch (e) {
+          console.warn('Image callback error:', e);
+        }
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function resetSlot(p, slot) {
+    var zone = document.getElementById(p + 'Drop' + slot);
+    var input = document.getElementById(p + 'Img' + slot);
+    var prev = document.getElementById(p + 'Prev' + slot);
+
+    if (zone) {
+      zone.classList.remove('has-image', 'dragover');
+      delete zone.dataset.base64;
+      var slotParent = zone.closest('.up-img-slot') || zone.parentElement;
+      if (slotParent) delete slotParent.dataset.base64;
+    }
+    if (prev) { prev.src = ''; prev.classList.remove('show'); }
+    if (input) input.value = '';
+
+    if (window.__activeDropSlot === p + '-' + slot) {
+      window.__activeDropSlot = null;
+    }
+
+    // ── NEW: signal Update Product that this slot should be cleared on submit ──
+    if (p === 'up' && typeof UP_STATE !== 'undefined' && UP_STATE.pendingImages) {
+      UP_STATE.pendingImages['image' + slot] = '';
+    }
+  }
+
+  function showDropError(zone, msg) {
+    if (!zone) return;
+    var hint = zone.querySelector('.dropzone-hint');
+    if (!hint) return;
+    var original = hint.innerHTML;
+    hint.innerHTML = '<strong style="color:#c00;">' + msg + '</strong>';
+    setTimeout(function() { hint.innerHTML = original; }, 2000);
+  }
+}
+
+function openUpdateProductModal() {
+  // Reset Product List dropdown
+  var pls = document.getElementById('upProductListSelect');
+  if (pls) {
+    pls.innerHTML = '<option value="">— select a product —</option>';
+    pls.disabled = true;
+  }
+
+  var delBtnReset = document.getElementById('upDeleteProductBtn');
+  if (delBtnReset) delBtnReset.disabled = true;
+
+  const modal = document.getElementById('updateProductModal');
+  if (!modal) { console.error('[up] #updateProductModal not found'); return; }
+
+  UP_STATE.email = '';
+  UP_STATE.productId = '';
+  UP_STATE.productsInCategory = [];
+  UP_STATE.currentImages = { image1: '', image2: '', image3: '' };
+  UP_STATE.pendingImages = {};
+  UP_STATE._pendingPayload = null;
+
+  // Reset count labels
+  var catCountLabel = document.getElementById('upCategoryCountLabel');
+  if (catCountLabel) { catCountLabel.textContent = ''; catCountLabel.classList.remove('zero', 'many'); }
+  var prodCountLabel = document.getElementById('upProductCountLabel');
+  if (prodCountLabel) { prodCountLabel.textContent = ''; prodCountLabel.classList.remove('zero', 'many'); }
+
+  var setVal = function(id, val) {
+    var el = document.getElementById(id);
+    if (el) el.value = val;
+    else console.warn('[up] missing element #' + id);
+  };
+  var setText = function(id, val) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = val;
+  };
+  var setDisplay = function(id, val) {
+    var el = document.getElementById(id);
+    if (el) el.style.display = val;
+  };
+
+  setDisplay('upGate', 'block');
+  setDisplay('upEditor', 'none');
+  setVal('upGateEmail', '');
+  setVal('upGatePassword', '');
+  setText('upGateMsg', '');
+  setText('upMsg', '');
+  setVal('upDescription', '');
+  setVal('upCurrentProductText', '');
+  setVal('upCurrentProductPrice', '');
+
+  // Reset each image dropzone to the empty state
+  [1, 2, 3].forEach(function(i) {
+    var inp  = document.getElementById('upImg' + i);
+    var prev = document.getElementById('upPrev' + i);
+    var zone = document.getElementById('upDrop' + i);
+
+    if (inp) inp.value = '';
+    if (prev) {
+      prev.removeAttribute('src');
+      prev.classList.remove('show');
+      prev.classList.remove('up-empty');   // old class, safe to remove
+    }
+    if (zone) {
+      zone.classList.remove('has-image', 'dragover');
+      delete zone.dataset.base64;
+    }
+  });
+
+  openModal('updateProductModal');
+  console.log('[up] modal opened');
+}
+
+function closeUpdateProductModal() {
+  const modal = document.getElementById('updateProductModal');
+  if (!modal) return;
+  if (!modal.classList.contains('show')) return;   // already closed
+  modal.classList.remove('show');
+
+  // Restore body scroll
+  document.body.style.overflow = '';
+  document.body.style.position = '';
+  document.body.style.width = '';
+  document.body.style.height = '';
+
+  // Hide footer the moment the close button is clicked
+  if (typeof hideFooter === 'function') hideFooter();
+
+  // Navigate to the Products page
+  if (typeof loadAllProducts === 'function') {
+    // loadAllProducts();
+    setActiveNav('products');   // ← ADD: immediate highlight
+    if (typeof loadAllProducts === 'function') {
+      loadAllProducts();
+    }
+  } else if (typeof loadHome === 'function') {
+    loadHome();
+  }
+}
+
+// function populateUpCurrentCategories(categories) {
+//   const sel = document.getElementById('upCurrentCategory');
+//   if (!sel) return;
+//   sel.innerHTML = '';
+//   if (!categories || !categories.length) {
+//     const opt = document.createElement('option');
+//     opt.value = '';
+//     opt.textContent = '— no products —';
+//     sel.appendChild(opt);
+//     loadUpProducts('');  // nothing to load
+//     return;
+//   }
+//   categories.forEach(function(c) {
+//     const opt = document.createElement('option');
+//     opt.value = c;
+//     opt.textContent = c;
+//     sel.appendChild(opt);
+//   });
+//   loadUpProducts(categories[0]);
+// }
+
+function populateUpCurrentCategories(categories) {
+  const sel = document.getElementById('upCurrentCategory');
+  const countLabel = document.getElementById('upCategoryCountLabel');
+  if (!sel) return;
+  sel.innerHTML = '';
+
+  // ── Update Category count label ──
+  var count = (categories || []).length;
+  if (countLabel) {
+    if (count > 0) {
+      countLabel.textContent = '(' + count + ')';
+      countLabel.classList.remove('zero');
+      countLabel.classList.toggle('many', count > 10);
+    } else {
+      countLabel.textContent = '(0)';
+      countLabel.classList.add('zero');
+      countLabel.classList.remove('many');
+    }
+  }
+
+  if (!categories || !categories.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '— no products —';
+    sel.appendChild(opt);
+    loadUpProducts('');
+    return;
+  }
+
+  categories.forEach(function(c) {
+    const opt = document.createElement('option');
+    opt.value = c;
+    opt.textContent = c;
+    sel.appendChild(opt);
+  });
+  loadUpProducts(categories[0]);
+}
+
+// function loadUpProducts(category) {
+//   const textInput = document.getElementById('upCurrentProductText');
+//   const priceInput = document.getElementById('upCurrentProductPrice');
+//   if (!textInput || !priceInput) return;
+
+//   if (!category) {
+//     UP_STATE.productsInCategory = [];
+//     UP_STATE.productId = '';
+//     textInput.value = '';
+//     priceInput.value = '';
+//     document.getElementById('upDescription').value = '';
+//     clearUpPreviews();
+
+//     var delBtn1 = document.getElementById('upDeleteProductBtn');
+//     if (delBtn1) delBtn1.disabled = true;
+    
+//     return;
+//   }
+
+//   textInput.value = 'Loading…';
+//   textInput.disabled = true;
+//   priceInput.value = '';
+
+//   google.script.run
+//     .withSuccessHandler(function(products) {
+//       UP_STATE.productsInCategory = products || [];
+//       textInput.disabled = false;
+
+//       if (!products || !products.length) {
+//         textInput.value = '';
+//         priceInput.value = '';
+//         UP_STATE.productId = '';
+//         document.getElementById('upDescription').value = '';
+//         clearUpPreviews();
+
+//         var delBtn0 = document.getElementById('upDeleteProductBtn');
+//         if (delBtn0) delBtn0.disabled = true;
+
+//         return;
+//       }
+
+//       // Auto-load first product: prefill all fields
+//       const first = products[0];
+//       UP_STATE.productId = first.productId;
+
+//       var delBtn = document.getElementById('upDeleteProductBtn');
+//       if (delBtn) delBtn.disabled = false;
+
+//       textInput.value = first.name;
+//       priceInput.value = first.price || 0;
+//       document.getElementById('upDescription').value = first.description || '';
+//       prefillUpPreviews(first);
+//     })
+//     .withFailureHandler(function(err) {
+//       textInput.disabled = false;
+//       textInput.value = '';
+//       priceInput.value = '';
+//       const m = document.getElementById('upMsg');
+//       if (m) { m.textContent = 'Error loading products: ' + (err.message || err); m.className = 'msg'; }
+//     })
+//     .getProductsForClientCategory(UP_STATE.email, category);
+// }
+
+// function loadUpProducts(category) {
+//   const textInput  = document.getElementById('upCurrentProductText');
+//   const priceInput = document.getElementById('upCurrentProductPrice');
+//   const listSelect = document.getElementById('upProductListSelect');
+//   if (!textInput || !priceInput) return;
+
+//   // ── Empty category — clear everything ──
+//   if (!category) {
+//     UP_STATE.productsInCategory = [];
+//     UP_STATE.productId = '';
+//     textInput.value = '';
+//     priceInput.value = '';
+//     document.getElementById('upDescription').value = '';
+//     clearUpPreviews();
+//     var delBtn1 = document.getElementById('upDeleteProductBtn');
+//     if (delBtn1) delBtn1.disabled = true;
+//     if (listSelect) {
+//       listSelect.innerHTML = '<option value="">— no products —</option>';
+//       listSelect.disabled = true;
+//     }
+//     return;
+//   }
+
+//   // ── Show loading in the input ──
+//   textInput.value = 'Loading…';
+//   textInput.disabled = true;
+//   priceInput.value = '';
+
+//   if (listSelect) {
+//     listSelect.innerHTML = '<option value="">— loading… —</option>';
+//     listSelect.disabled = true;
+//   }
+
+//   google.script.run
+//     .withSuccessHandler(function(products) {
+//       UP_STATE.productsInCategory = products || [];
+//       textInput.disabled = false;
+
+//       // ── No products in this category — clear all ──
+//       if (!products || !products.length) {
+//         textInput.value = '';
+//         priceInput.value = '';
+//         UP_STATE.productId = '';
+//         document.getElementById('upDescription').value = '';
+//         clearUpPreviews();
+//         var delBtn0 = document.getElementById('upDeleteProductBtn');
+//         if (delBtn0) delBtn0.disabled = true;
+
+//         if (listSelect) {
+//           listSelect.innerHTML = '<option value="">— no products —</option>';
+//           listSelect.disabled = true;
+//         }
+//         return;
+//       }
+
+//       // ── Populate the Product List dropdown ──
+//       if (listSelect) {
+//         listSelect.disabled = false;
+//         var options = ['<option value="">— select a product —</option>'];
+//         products.forEach(function(p) {
+//           options.push(
+//             '<option value="' + escapeHtml(p.productId) + '">' +
+//               escapeHtml(p.name) +
+//             '</option>'
+//           );
+//         });
+//         listSelect.innerHTML = options.join('');
+//       }
+
+//       // ── Auto-load the FIRST product (same as before) ──
+//       const first = products[0];
+//       UP_STATE.productId = first.productId;
+//       textInput.value = first.name;
+//       priceInput.value = first.price || 0;
+//       document.getElementById('upDescription').value = first.description || '';
+//       prefillUpPreviews(first);
+
+//       // Sync dropdown selection to the first product
+//       if (listSelect) listSelect.value = first.productId;
+
+//       // Enable delete button (product loaded)
+//       var delBtn = document.getElementById('upDeleteProductBtn');
+//       if (delBtn) delBtn.disabled = false;
+//     })
+//     .withFailureHandler(function(err) {
+//       textInput.disabled = false;
+//       textInput.value = '';
+//       priceInput.value = '';
+//       var m = document.getElementById('upMsg');
+//       if (m) { m.textContent = 'Error loading products: ' + (err.message || err); m.className = 'msg'; }
+//       if (listSelect) {
+//         listSelect.innerHTML = '<option value="">— error —</option>';
+//         listSelect.disabled = true;
+//       }
+//     })
+//     .getProductsForClientCategory(UP_STATE.email, category);
+// }
+
+function loadUpProducts(category) {
+  const textInput  = document.getElementById('upCurrentProductText');
+  const priceInput = document.getElementById('upCurrentProductPrice');
+  const listSelect = document.getElementById('upProductListSelect');
+  const countLabel = document.getElementById('upProductCountLabel');
+  if (!textInput || !priceInput) return;
+
+  // ── Empty category — clear everything ──
+  if (!category) {
+    UP_STATE.productsInCategory = [];
+    UP_STATE.productId = '';
+    textInput.value = '';
+    priceInput.value = '';
+    document.getElementById('upDescription').value = '';
+    clearUpPreviews();
+    var delBtn1 = document.getElementById('upDeleteProductBtn');
+    if (delBtn1) delBtn1.disabled = true;
+    if (listSelect) {
+      listSelect.innerHTML = '<option value="">— no products —</option>';
+      listSelect.disabled = true;
+    }
+    // Update count label
+    if (countLabel) {
+      countLabel.textContent = '(0)';
+      countLabel.classList.add('zero');
+      countLabel.classList.remove('many');
+    }
+    return;
+  }
+
+  // ── Show loading ──
+  textInput.value = 'Loading…';
+  textInput.disabled = true;
+  priceInput.value = '';
+
+  if (listSelect) {
+    listSelect.innerHTML = '<option value="">— loading… —</option>';
+    listSelect.disabled = true;
+  }
+
+  // Optionally show loading state in count
+  if (countLabel) {
+    countLabel.textContent = '…';
+    countLabel.classList.remove('zero', 'many');
+  }
+
+  google.script.run
+    .withSuccessHandler(function(products) {
+      UP_STATE.productsInCategory = products || [];
+      textInput.disabled = false;
+
+      // ── No products in this category ──
+      if (!products || !products.length) {
+        textInput.value = '';
+        priceInput.value = '';
+        UP_STATE.productId = '';
+        document.getElementById('upDescription').value = '';
+        clearUpPreviews();
+        var delBtn0 = document.getElementById('upDeleteProductBtn');
+        if (delBtn0) delBtn0.disabled = true;
+
+        if (listSelect) {
+          listSelect.innerHTML = '<option value="">— no products —</option>';
+          listSelect.disabled = true;
+        }
+        if (countLabel) {
+          countLabel.textContent = '(0)';
+          countLabel.classList.add('zero');
+          countLabel.classList.remove('many');
+        }
+        return;
+      }
+
+      // ── Populate the Product List dropdown ──
+      if (listSelect) {
+        listSelect.disabled = false;
+        var options = ['<option value="">— select a product —</option>'];
+        products.forEach(function(p) {
+          options.push(
+            '<option value="' + escapeHtml(p.productId) + '">' +
+              escapeHtml(p.name) +
+            '</option>'
+          );
+        });
+        listSelect.innerHTML = options.join('');
+      }
+
+      // ── Update Product List count label ──
+      if (countLabel) {
+        var count = products.length;
+        countLabel.textContent = '(' + count + ')';
+        countLabel.classList.remove('zero');
+        countLabel.classList.toggle('many', count > 10);
+      }
+
+      // ── Auto-load the FIRST product (same as before) ──
+      const first = products[0];
+      UP_STATE.productId = first.productId;
+      textInput.value = first.name;
+      priceInput.value = first.price || 0;
+      document.getElementById('upDescription').value = first.description || '';
+      prefillUpPreviews(first);
+
+      if (listSelect) listSelect.value = first.productId;
+
+      var delBtn = document.getElementById('upDeleteProductBtn');
+      if (delBtn) delBtn.disabled = false;
+    })
+    .withFailureHandler(function(err) {
+      textInput.disabled = false;
+      textInput.value = '';
+      priceInput.value = '';
+      var m = document.getElementById('upMsg');
+      if (m) { m.textContent = 'Error loading products: ' + (err.message || err); m.className = 'msg'; }
+      if (listSelect) {
+        listSelect.innerHTML = '<option value="">— error —</option>';
+        listSelect.disabled = true;
+      }
+      if (countLabel) {
+        countLabel.textContent = '(?)';
+        countLabel.classList.add('zero');
+        countLabel.classList.remove('many');
+      }
+    })
+    .getProductsForClientCategory(UP_STATE.email, category);
+}
+
+function prefillUpPreviews(product) {
+  UP_STATE.currentImages = {
+    image1: product.image1 || '',
+    image2: product.image2 || '',
+    image3: product.image3 || ''
+  };
+  UP_STATE.pendingImages = {};
+  [1, 2, 3].forEach(function(i) {
+    var prev = document.getElementById('upPrev' + i);
+    var zone = document.getElementById('upDrop' + i);
+    var inp  = document.getElementById('upImg' + i);
+    if (!prev) return;
+
+    var url = UP_STATE.currentImages['image' + i];
+
+    if (url) {
+      prev.src = url;
+      prev.classList.add('show');
+      prev.classList.remove('up-empty');
+      if (zone) {
+        zone.classList.add('has-image');
+        delete zone.dataset.base64;   // reset — image is on server, not pending
+      }
+    } else {
+      prev.removeAttribute('src');
+      prev.classList.remove('show');
+      prev.classList.remove('up-empty');
+      if (zone) {
+        zone.classList.remove('has-image');
+        delete zone.dataset.base64;
+      }
+    }
+    if (inp) inp.value = '';
+  });
+}
+
+function clearUpPreviews() {
+  [1, 2, 3].forEach(function(i) {
+    var prev = document.getElementById('upPrev' + i);
+    var zone = document.getElementById('upDrop' + i);
+    if (prev) { prev.removeAttribute('src'); prev.classList.remove('show', 'up-empty'); }
+    if (zone) { zone.classList.remove('has-image', 'dragover'); delete zone.dataset.base64; }
+  });
+  UP_STATE.currentImages = { image1: '', image2: '', image3: '' };
+  UP_STATE.pendingImages = {};
+}
+
+function submitUpdateProduct() {
+  const msg = document.getElementById('upMsg');
+  if (!UP_STATE.email || !UP_STATE.productId) {
+    if (msg) {
+      msg.textContent = 'Select a category first so a product can be identified.';
+      msg.className = 'msg';
+    }
+    return;
+  }
+
+  const typedName  = document.getElementById('upCurrentProductText').value.trim();
+  const typedPrice = document.getElementById('upCurrentProductPrice').value;
+  const newDesc    = document.getElementById('upDescription').value.trim();
+
+  if (!typedName) {
+    if (typeof openUpResultModal === 'function') {
+      openUpResultModal(false, 'Product name cannot be empty.');
+    } else {
+      alert('Product name cannot be empty.');
+    }
+    return;
+  }
+
+  const original = UP_STATE.productsInCategory.find(function(p) {
+    return p.productId === UP_STATE.productId;
+  }) || {};
+
+  // Resolve final price
+  let finalPrice = typedPrice;
+  if (finalPrice === '' || finalPrice === null || finalPrice === undefined) {
+    finalPrice = original.price != null ? original.price : 0;
+  }
+  finalPrice = Number(finalPrice);
+  if (isNaN(finalPrice) || finalPrice < 0) {
+    if (typeof openUpResultModal === 'function') {
+      openUpResultModal(false, 'Please enter a valid price (0 or higher).');
+    } else {
+      alert('Please enter a valid price (0 or higher).');
+    }
+    return;
+  }
+
+  // Build the confirm summary HTML
+  const body = document.getElementById('upConfirmBody');
+  if (body) {
+    const nameChanged  = (original.name || '') !== typedName;
+    const priceChanged = Number(original.price || 0) !== finalPrice;
+    const descChanged  = String(original.description || '') !== newDesc;
+    const imgSummary   = countImageChanges();
+
+    const rows = [];
+    rows.push(rowHtml('Product ID', escapeHtml(UP_STATE.productId)));
+    const catSel = document.getElementById('upCurrentCategory');
+    rows.push(rowHtml('Category', escapeHtml(catSel ? catSel.value : '—')));
+
+    if (nameChanged) {
+      rows.push(rowHtml('Name',
+        escapeHtml(original.name || '—') +
+        ' <span class="up-confirm-arrow">→</span> ' +
+        escapeHtml(typedName)));
+    } else {
+      rows.push(rowHtml('Name', escapeHtml(typedName) + ' (unchanged)'));
+    }
+
+    if (priceChanged) {
+      rows.push(rowHtml('Price',
+        '₦' + Number(original.price || 0).toLocaleString() +
+        ' <span class="up-confirm-arrow">→</span> ₦' + finalPrice.toLocaleString()));
+    } else {
+      rows.push(rowHtml('Price', '₦' + finalPrice.toLocaleString() + ' (unchanged)'));
+    }
+
+    rows.push(rowHtml('Description', descChanged ? 'changed' : 'unchanged'));
+    rows.push(rowHtml('Images', imgSummary));
+
+    body.innerHTML = rows.join('');
+  }
+
+  // Stash payload for doSubmitUpdateProduct
+  UP_STATE._pendingPayload = {
+    email: UP_STATE.email,
+    productId: UP_STATE.productId,
+    newName: typedName,
+    newDescription: newDesc,
+    newPrice: finalPrice,
+    images: Object.assign({}, UP_STATE.pendingImages)
+  };
+
+  // ── Show the INLINE confirm panel (no modal-overlay involved) ──
+  const inlinePanel = document.getElementById('upInlineConfirm');
+  if (inlinePanel) {
+    inlinePanel.style.display = 'flex';
+  } else {
+    // Fallback: if the inline panel is somehow missing, use native confirm
+    if (confirm('Update this product?')) doSubmitUpdateProduct();
+  }
+}
+
+function rowHtml(key, valueHtml) {
+  return '<div class="up-confirm-row">' +
+    '<span class="up-confirm-key">' + escapeHtml(key) + '</span>' +
+    '<span class="up-confirm-val">' + valueHtml + '</span>' +
+  '</div>';
+}
+
+function doSubmitUpdateProduct() {
+  const payload = UP_STATE._pendingPayload;
+  if (!payload) {
+    console.warn('[up] doSubmitUpdateProduct: no payload');
+    return;
+  }
+
+  // ── 1. Hide the inline confirm panel (no modal involved) ──
+  hideInlineConfirm();
+
+  // ── 2. Show "Updating…" inside the update modal ──
+  const msg = document.getElementById('upMsg');
+  if (msg) {
+    msg.textContent = 'Updating…';
+    msg.className = 'msg';
+  }
+
+  // ── 3. Disable the Yes button while in flight ──
+  const yesBtn = document.getElementById('upConfirmYesBtn');
+  if (yesBtn) yesBtn.disabled = true;
+
+  // ── 4. Server call ──
+  google.script.run
+    .withSuccessHandler(function(res) {
+      if (yesBtn) yesBtn.disabled = false;
+
+      if (res && res.success) {
+        // Success message inline in the update modal
+        var upMsg = document.getElementById('upMsg');
+        if (upMsg) {
+          upMsg.textContent = '✅ ' + (res.message || 'Product updated.');
+          upMsg.className = 'msg success';
+          setTimeout(function() {
+            if (upMsg.textContent.indexOf('updated') !== -1) {
+              upMsg.textContent = '';
+              upMsg.className = 'msg';
+            }
+          }, 3000);
+        }
+
+        // Refresh the product dropdown (stays within the update modal)
+        var curCatSel = document.getElementById('upCurrentCategory');
+        var cat = curCatSel ? curCatSel.value : '';
+        if (cat && typeof loadUpProducts === 'function') {
+          loadUpProducts(cat);
+        }
+
+        // ── DO NOTHING ELSE ──
+        // No openUpResultModal.
+        // No closeUpdateProductModal.
+        // No closeAllModals.
+        // No openModal.
+        // The update modal MUST stay open.
+      } else {
+        var upMsg2 = document.getElementById('upMsg');
+        if (upMsg2) {
+          upMsg2.textContent = (res && res.message) || 'Update failed.';
+          upMsg2.className = 'msg';
+        }
+      }
+    })
+    .withFailureHandler(function(err) {
+      if (yesBtn) yesBtn.disabled = false;
+      var upMsg3 = document.getElementById('upMsg');
+      if (upMsg3) {
+        upMsg3.textContent = 'Error: ' + (err.message || err);
+        upMsg3.className = 'msg';
+      }
+    })
+    .updateProduct(payload);
+}
+
+function openUpResultModal(success, text) {
+  const m = document.getElementById('upResultModal');
+  const icon = document.getElementById('upResultIcon');
+  const txt  = document.getElementById('upResultText');
+  if (icon) icon.textContent = success ? '✅' : '⚠️';
+  if (txt) {
+    txt.textContent = text || (success ? 'Product updated.' : 'Update failed.');
+    txt.style.color = success ? '#1a1a2e' : '#c00';
+  }
+  if (m) openModal('upResultModal');
+}
+
+function closeUpResultModal() {
+  const m = document.getElementById('upResultModal');
+  if (m) m.classList.remove('show');
+}
+
+function closeUpConfirmModal() {
+  const m = document.getElementById('upConfirmModal');
+  if (m) m.classList.remove('show');
+}
+
+function countImageChanges() {
+  const p = UP_STATE.pendingImages;
+  let replaced = 0, cleared = 0;
+  ['image1','image2','image3'].forEach(function(k) {
+    if (p[k] === '') cleared++;
+    else if (typeof p[k] === 'string' && p[k].length > 0) replaced++;
+  });
+  const parts = [];
+  if (replaced) parts.push(replaced + ' replaced');
+  if (cleared)  parts.push(cleared + ' cleared');
+  return parts.length ? parts.join(', ') : 'unchanged';
+}
+
+// /* ============================================================
+//    UPDATE PRODUCT MODAL
+//    ============================================================ */
+function populateUpEditor(p) {
+  UP_STATE.productId = p.productId;
+  UP_STATE.currentImages = {
+    image1: p.image1 || '',
+    image2: p.image2 || '',
+    image3: p.image3 || ''
+  };
+  UP_STATE.pendingImages = {};  // reset pending
+
+  document.getElementById('upDescription').value = p.description || '';
+
+  [1, 2, 3].forEach(function(i) {
+    const prev = document.getElementById('upPrev' + i);
+    const url = UP_STATE.currentImages['image' + i];
+    if (url) {
+      prev.src = url;
+      prev.classList.remove('up-empty');
+    } else {
+      prev.removeAttribute('src');
+      prev.classList.add('up-empty');
+    }
+    const inp = document.getElementById('upImg' + i);
+    if (inp) inp.value = '';
+  });
+}
+
+function clearUpEditor() {
+  UP_STATE.productId = '';
+  document.getElementById('upDescription').value = '';
+  [1, 2, 3].forEach(function(i) {
+    const prev = document.getElementById('upPrev' + i);
+    if (prev) {
+      prev.removeAttribute('src');
+      prev.classList.add('up-empty');
+    }
+  });
+}
+
+/**
+ * Checks that the requested quantity does not exceed current stock.
+ * Does NOT return any amount — the caller already knows the amount.
+ * Resolves with { ok: true } or { ok: false, message }.
+ */
+function verifyStockOnly(productId, qty) {
+  return new Promise(function(resolve) {
+    google.script.run
+      .withSuccessHandler(function(res) {
+        resolve(res || { ok: false, message: 'Unknown server error.' });
+      })
+      .withFailureHandler(function(err) {
+        resolve({ ok: false, message: err && err.message ? err.message : String(err) });
+      })
+      .verifyStockOnly(String(productId), Number(qty) || 1);
+  });
+}
+
+/**
+ * Opens Paystack with the CALLER-PROVIDED totalKobo.
+ * Does NOT compute amount itself. Uses exactly what it receives.
+ *
+ * opts = {
+ *   productId:   string,
+ *   productName: string,
+ *   unitPrice:   number (naira),
+ *   qty:         integer,
+ *   totalKobo:   integer (already computed by caller),
+ *   stockQty:    number (optional — used only to short-circuit obviously-too-large qty)
+ * }
+ */
+function openPaystackDirect(opts) {
+  if (!opts || !opts.productId) {
+    alert('Missing product.');
+    return;
+  }
+  if (!APP_CONFIG.paystackPublicKey || APP_CONFIG.paystackPublicKey.includes('YOUR_PUBLIC')) {
+    alert('Paystack public key not configured.');
+    return;
+  }
+  if (typeof PaystackPop === 'undefined') {
+    alert('Payment library not loaded. Reload the page.');
+    return;
+  }
+  if (!opts.totalKobo || opts.totalKobo <= 0) {
+    alert('Invalid payment amount.');
+    return;
+  }
+
+  // Snapshot everything into local constants so async callbacks can't corrupt it
+  const FINAL_PRODUCT_ID   = String(opts.productId);
+  const FINAL_PRODUCT_NAME = String(opts.productName || '');
+  const FINAL_UNIT_PRICE   = Number(opts.unitPrice || 0);
+  const FINAL_QTY          = Math.max(1, Math.floor(Number(opts.qty) || 1));
+  const FINAL_AMOUNT_KOBO  = Math.round(Number(opts.totalKobo));
+  const FINAL_SELLER_EMAIL = ''; // filled from beginCheckout response if needed
+
+  console.log('[openPaystackDirect] FROZEN AMOUNT:', FINAL_AMOUNT_KOBO,
+              '= ₦' + (FINAL_AMOUNT_KOBO / 100).toLocaleString());
+
+  showCheckoutOverlay('Checking availability…');
+
+  verifyStockOnly(FINAL_PRODUCT_ID, FINAL_QTY).then(function(stockCheck) {
+    hideCheckoutOverlay();
+
+    if (!stockCheck || !stockCheck.ok) {
+      alert((stockCheck && stockCheck.message) || 'Product unavailable.');
+      if (typeof loadHome === 'function') loadHome();
+      return;
+    }
+
+    // ---- Paystack setup with the FIXED, FROZEN amount ----
+    const paystackConfig = {
+      key: APP_CONFIG.paystackPublicKey,
+      email: 'buyer@example.com',            // ⚠️ replace in production
+      amount: FINAL_AMOUNT_KOBO,             // ← THE VALUE. Never changes.
+      currency: 'NGN',
+      ref: 'TXN_' + Date.now() + '_' + Math.floor(Math.random() * 1e6),
+      metadata: {
+        productId: FINAL_PRODUCT_ID,
+        productName: FINAL_PRODUCT_NAME,
+        qty: FINAL_QTY,
+        unitPrice: FINAL_UNIT_PRICE,
+        totalNGN: FINAL_AMOUNT_KOBO / 100
+      },
+      callback: function(response) {
+        finalizeCheckout(response.reference, FINAL_PRODUCT_ID, FINAL_SELLER_EMAIL, FINAL_QTY);
+      },
+      onClose: function() { hideCheckoutOverlay(); }
+    };
+
+    console.log('[openPaystackDirect] Paystack config.amount:', paystackConfig.amount);
+    console.log('[openPaystackDirect] Paystack config.email :', paystackConfig.email);
+
+    const handler = PaystackPop.setup(paystackConfig);
+    handler.openIframe();
+  }).catch(function(err) {
+    hideCheckoutOverlay();
+    alert('Stock check error: ' + (err && err.message ? err.message : err));
+  });
+}
+
+// ==================== UTIL ====================
+function esc(s) {
+  return String(s || '')
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+</script>
